@@ -1,0 +1,11 @@
+{
+  "name": "ai-holdem",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Three local Ollama models play Texas Hold'em against each other. You watch every card, thought, and bet.",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}
