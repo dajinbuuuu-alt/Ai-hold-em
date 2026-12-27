@@ -123,3 +123,21 @@ By model (new run, all 479 decisions):
 ## Files changed
 
 Only `overnight-report-2.md` is new in git. No game code was changed. Logs and test scripts are in `logs/long-test-2/`, which git ignores.
+
+## Follow-up checks (December 27, after the report)
+
+### 1. Why 9 of 10 finished matches ended on the first hand
+
+This is normal play, not an engine or runner bug.
+- In every finished match, the hand went through normal streets. No hand ended on a pre-flop all-in. The models put chips in with bets, raises and calls, then went all-in on the flop, turn or river. Example (match 8): the turn pot reached 1200 chips before the all-in, and the chips moved by the engine's normal pot and side-pot rules.
+- All 10 matches went to showdown in the hand that ended them. The final stacks add up to 3000 (3 × 1000) every time, and 2 seats had 0 chips when the match ended. Chip totals are conserved and the match ended only when 2 seats had no chips.
+- The engine tests already cover all-in raises, short all-in raises, side pots and uncalled chips; all pass.
+- So the first-hand endings come from the models' choices: pot-sized bets and calls with weak hands put all 3 players all-in on one hand. The sample is small (10 matches, 10 hands). The old run had 3 one-hand matches out of 18 and averaged 4.5 hands per match.
+
+### 2. Why repeat calls rose
+
+The rise is a counting error in the test checker, not a change in model behavior.
+- The checker kept one action streak per model across the whole run. In the new run the scheduler played 24 matches in parallel and grouped decisions by model. So 6 calls in a row often came from 6 different matches (mostly the first pre-flop call of each match), not from one model calling 6 times in one match.
+- Of qwen's 16 flagged decisions, they were spread over 12 different matches. When streaks are counted inside one match, the new run has **0 streaks of 6 or more** (max: qwen 4, gemma3 4, dolphin3 5, dolphin-mistral 3). The old logs had 3 such streaks (qwen 2, gemma3 1).
+- Qwen does call a lot (83 of 125 decisions, 66%), but it does not repeat calls 6+ times in a row in one match.
+- No AI prompt or memory change was made for this. The checker should track streaks per match in future runs.
