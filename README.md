@@ -24,18 +24,18 @@ Tick **Demo mode** in Setup to watch scripted players without a model server.
 
 ## Rules
 
-- Three seats, 1,000 chips each, blinds 10/20 fixed for the match.
+- Three seats, 1,000 chips each. Blinds rise by hand: 10/20 (hands 1–3), 25/50 (4–6), 50/100 (7–8), then 100/200 (9–10).
 - A match is up to 10 hands. If one model holds all 3,000 chips, the match ends at once. After hand 10, the chip leader wins.
 - A model sees only its own two cards and the board. You see every card, including folded hands and private thinking.
 - The engine gives each model its exact current best five, paired-board facts, draw outs, cards left to deal, and one action summary per street. A free check cannot be folded; the prompt says when checking closes the street or ends the river hand.
 - Standard No-Limit Hold'em: four betting rounds, minimum raises, all-in, side pots, uncalled bets returned, split pots.
-- Bad or missing answer: the page asks the model once more with the list of legal moves. If that fails too, the model checks when it can, else folds. A move that takes more than 240 s counts as missing.
+- Bad or missing answer: the page asks once more with the exact legal action keys. If that fails too, it checks when free, calls at 25% pot odds or less, and otherwise folds. A move that takes more than 240 s counts as missing.
 
 ## Memory and learning
 
-- After each hand, every model rewrites its private notes (at most 150 words) about its own play and each opponent's strengths and weaknesses. A model only learns from cards it actually saw: folded hands stay hidden.
-- Engine-verified showdown cards and hand names are included in the memory prompt. Unsupported opponent hand rankings are replaced before notes are saved.
-- Notes go into that model's next prompts, including in later matches. They are stored in your browser's `localStorage`, keyed by server and model name, so they survive reloads and Rematches.
+- After each hand, the memory updater sees only literal action lines, streets reached, shown cards, and numeric match counters. It returns one note per player, one sentence and at most 25 words.
+- Notes that mention an unplayed street or fail the length rules are rejected; the previous note stays, while numeric counters still update. Notes are stored in `localStorage` for the current match.
+- **Rematch** resets counters and clears per-match notes. **Forget memory** still clears all notes manually.
 - **Forget memory** clears all notes.
 
 ## Controls
@@ -43,7 +43,7 @@ Tick **Demo mode** in Setup to watch scripted players without a model server.
 - **Pause / Resume**: stops after the current move finishes.
 - **Step**: while paused, plays exactly one move.
 - **Speed**: Slow, Normal, Fast, Max. Hand results always pause briefly so you can read them.
-- **Rematch**: resets chips to 1,000, keeps memory.
+- **Rematch**: resets chips and match counters to their starting values, and clears per-match notes.
 - **Setup**: change models or turn Demo mode on or off. **Retry** checks local model servers again without reloading the page.
 
 ## Files

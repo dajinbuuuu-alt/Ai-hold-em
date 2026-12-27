@@ -3,7 +3,7 @@
 import * as engine from './engine.js';
 import * as ai from './ai.js';
 import * as store from './memory.js';
-import { RANK_CHARS, SUITS, isRed, rankOf, suitOf } from './poker.js';
+import { RANK_CHARS, SUITS, isRed, rankOf, suitOf, cardLabel } from './poker.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -191,7 +191,8 @@ function renderHeader() {
     $('matchInfo').textContent = state.handNumber === 0 ? 'Ready to deal' : `Hand ${state.handNumber} of ${r.maxHands}`;
     if (state.street) chips.push({ text: engine.STREET_LABELS[state.street] });
   }
-  chips.push({ text: `Blinds ${r.smallBlind}/${r.bigBlind}` });
+  const level = state.handNumber > 0 ? state.blindAmounts : engine.blindsForHand(1);
+  chips.push({ text: `Blinds ${level.smallBlind}/${level.bigBlind}` });
   if (cfg.demo) chips.push({ text: 'Demo players' });
   if (running && paused) chips.push({ text: stepPending ? 'Stepping' : 'Paused', cls: 'paused' });
   const box = $('matchSub');
@@ -404,14 +405,12 @@ function startMatch(nextCfg) {
   playMatch(runId);
 }
 
-function recentHandsFor(i) {
-  return state.finishedHands.slice(-3).map((h) => h.perSeat[i]);
-}
-
 async function playOneAction(runId) {
   const i = state.toAct;
   const seat = state.seats[i];
   const legal = engine.getLegal(state, i);
+  const legalActions = cfg.demo ? [] : ai.buildLegalActions(state, i);
+  const decisionState = cfg.demo ? null : ai.buildDecisionState(state, i, legalActions);
   thinkingSeat = i;
   seat.thinking = '';
   seat.raw = '';
@@ -427,7 +426,7 @@ async function playOneAction(runId) {
     if (d.content) seat.raw += d.content;
     refreshLive(i);
   };
-  const ask = (retry) => (cfg.demo
+  const ask = () => (cfg.demo
     ? ai.demoDecide({ state, seat: i, legal, onDelta, signal: abortCtl?.signal })
     : ai.decide({
       baseUrl: seat.baseUrl || cfg.baseUrl,
@@ -435,31 +434,32 @@ async function playOneAction(runId) {
       model: seat.model,
       state,
       seat: i,
-      legal,
+      legalActions,
       think: ai.isThinkingModel(seat.model),
-      memory: store.getNotes(seat.model),
-      recentHands: recentHandsFor(i),
-      retry,
       onDelta,
       signal: abortCtl?.signal,
     }));
 
-  let decision = await ask(null);
+  let decision = await ask();
   if (runId !== currentRun) return;
 
-  let result = decision.failed ? { ok: false, error: decision.error } : engine.act(state, i, decision);
-  if (!result.ok && !decision.failed) {
-    // Ask once more, with the reason the move was rejected.
-    decision = await ask({ reason: result.error });
-    if (runId !== currentRun) return;
-    result = decision.failed ? { ok: false, error: decision.error } : engine.act(state, i, decision);
-  }
+  const option = cfg.demo ? null : legalActions.find((item) => item.key === decision.action);
+  const move = cfg.demo ? decision : option?.mode === 'raise'
+    ? { action: 'raise', raise_to: option.amount }
+    : { action: option?.mode || 'check' };
+  let result = decision.failed ? { ok: false, error: decision.error } : engine.act(state, i, move);
   if (!result.ok) {
-    const fallback = legal.canCheck ? 'check' : 'fold';
+    const fallback = cfg.demo
+      ? (legal.canCheck ? 'check' : (legal.callAmount / Math.max(1, state.pot + legal.callAmount) <= 0.25 ? 'call' : 'fold'))
+      : ai.fallbackAction(legalActions, decisionState.pot_odds_pct);
     const why = decision.failed ? decision.error : result.error;
     seat.lastThought = `(Auto ${fallback}: no legal move came back. ${why})`;
+    const fallbackOption = cfg.demo ? null : legalActions.find((item) => item.key === fallback);
+    const fallbackMove = cfg.demo ? { action: fallback } : fallbackOption?.mode === 'raise'
+      ? { action: 'raise', raise_to: fallbackOption.amount }
+      : { action: fallbackOption?.mode || 'check' };
     decision = { thought: seat.lastThought, action: fallback, raw: decision.raw || '' };
-    result = engine.act(state, i, { action: fallback });
+    result = engine.act(state, i, fallbackMove);
     if (!result.ok) throw new Error(`Fallback move failed: ${result.error}`);
   } else {
     seat.lastThought = decision.thought || '';
@@ -475,32 +475,40 @@ async function updateMemories(runId) {
   if (!hand) return;
   for (const s of state.seats) memoryBusy[s.seat] = true;
   renderPanels();
-  for (const s of state.seats) {
+  const counters = Object.fromEntries(state.seats.map((s) => [s.name, { ...s.stats }]));
+  const streetsReached = [...new Set(state.handLog.map((entry) => entry.street).filter(Boolean))]
+    .map((street) => engine.STREET_LABELS[street]);
+  if (hand.result.wentToShowdown) streetsReached.push('Showdown');
+  const actionLogLines = state.handLog.filter((entry) => entry.seat !== null)
+    .map((entry) => `${state.seats[entry.seat].name} ${entry.text}`);
+  const shownCards = hand.result.wentToShowdown
+    ? hand.result.reveals.map((r) => `${state.seats[r.seat].name}: ${r.hole.map(cardLabel).join(' ')} (${r.handName})`)
+    : 'none';
+  const updater = state.seats[0];
+  try {
+    const result = await ai.updateMemory({
+      baseUrl: updater.baseUrl || cfg.baseUrl,
+      provider: updater.provider || cfg.provider || 'ollama',
+      model: updater.model,
+      actionLogLines,
+      streetsReached,
+      shownCards,
+      counters,
+      signal: abortCtl?.signal,
+    });
     if (runId !== currentRun) return;
-    try {
-      const opponents = state.seats.filter((o) => o !== s).map((o) => o.name);
-      const notes = await ai.updateMemory({
-        baseUrl: s.baseUrl || cfg.baseUrl,
-        provider: s.provider || cfg.provider || 'ollama',
-        model: s.model,
-        name: s.name,
-        opponents,
-        memory: store.getNotes(s.model),
-        handSummary: hand.perSeat[s.seat],
-        verifiedShowdownHands: hand.result.wentToShowdown
-          ? hand.result.reveals.filter((r) => r.seat !== s.seat).map((r) => ({ name: state.seats[r.seat].name, hole: r.hole, handName: r.handName }))
-          : [],
-        signal: abortCtl?.signal,
-      });
-      if (runId !== currentRun) return;
-      store.setNotes(s.model, notes, { hand: hand.handNumber });
-    } catch (e) {
-      if (runId !== currentRun) return;
-      console.warn('Memory update failed for', s.model, e);
-    } finally {
-      memoryBusy[s.seat] = false;
-      if (runId === currentRun) renderPanels();
+    for (const s of state.seats) {
+      const note = result.notes[s.name] ?? store.getNotes(s.model);
+      store.setNotes(s.model, note, { hand: hand.handNumber, counters: { ...s.stats } });
     }
+    if (result.rejected.length) console.warn('Memory notes rejected for', result.rejected.join(', '), result.error);
+  } catch (e) {
+    if (runId !== currentRun) return;
+    console.warn('Memory update failed for match notes', e);
+    for (const s of state.seats) store.setNotes(s.model, store.getNotes(s.model), { hand: hand.handNumber, counters: { ...s.stats } });
+  } finally {
+    for (const s of state.seats) memoryBusy[s.seat] = false;
+    if (runId === currentRun) renderPanels();
   }
 }
 
@@ -687,7 +695,10 @@ function wireEvents() {
     syncControls();
   });
   $('btnRematch').addEventListener('click', () => {
-    if (cfg) startMatch(cfg);
+    if (cfg) {
+      store.clearMemory();
+      startMatch(cfg);
+    }
   });
   $('btnForget').addEventListener('click', () => {
     if (!confirm('Clear the memory notes of every model? This cannot be undone.')) return;
