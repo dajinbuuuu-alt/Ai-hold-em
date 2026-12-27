@@ -27,12 +27,14 @@ Tick **Demo mode** in Setup to watch scripted players without a model server.
 - Three seats, 1,000 chips each, blinds 10/20 fixed for the match.
 - A match is up to 10 hands. If one model holds all 3,000 chips, the match ends at once. After hand 10, the chip leader wins.
 - A model sees only its own two cards and the board. You see every card, including folded hands and private thinking.
+- The engine gives each model its exact current best five, paired-board facts, draw outs, cards left to deal, and one action summary per street. A free check cannot be folded; the prompt says when checking closes the street or ends the river hand.
 - Standard No-Limit Hold'em: four betting rounds, minimum raises, all-in, side pots, uncalled bets returned, split pots.
 - Bad or missing answer: the page asks the model once more with the list of legal moves. If that fails too, the model checks when it can, else folds. A move that takes more than 240 s counts as missing.
 
 ## Memory and learning
 
 - After each hand, every model rewrites its private notes (at most 150 words) about its own play and each opponent's strengths and weaknesses. A model only learns from cards it actually saw: folded hands stay hidden.
+- Engine-verified showdown cards and hand names are included in the memory prompt. Unsupported opponent hand rankings are replaced before notes are saved.
 - Notes go into that model's next prompts, including in later matches. They are stored in your browser's `localStorage`, keyed by server and model name, so they survive reloads and Rematches.
 - **Forget memory** clears all notes.
 

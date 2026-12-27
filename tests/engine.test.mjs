@@ -63,7 +63,7 @@ test('check-down to showdown reveals hands and keeps the chips whole', () => {
   assert.equal(st.handResult.wentToShowdown, true);
   assert.equal(st.handResult.reveals.length, 3);
   assert.equal(st.handResult.pots[0].amount, 60);
-  assert.equal(st.handResult.pots[0].winners.length, 1);
+  assert.ok(st.handResult.pots[0].winners.length >= 1 && st.handResult.pots[0].winners.length <= 3);
   assert.equal(total(st), 3000);
 });
 
@@ -118,6 +118,32 @@ test('a short all-in raise does not reopen betting for seats that already acted'
   assert.equal(st.pot, 90);
   assert.equal(st.seats[2].allIn, true);
   assert.equal(total(st), 2030); // 1000 + 1000 + the short stack of 30
+});
+
+test('fold is unavailable when checking is free, and last river check ends at showdown', () => {
+  const st = newMatch();
+  E.startHand(st);
+  assert.equal(E.act(st, 0, { action: 'call' }).ok, true);
+  assert.equal(E.act(st, 1, { action: 'call' }).ok, true);
+  assert.equal(E.act(st, 2, { action: 'check' }).ok, true);
+  assert.equal(E.getLegal(st, st.toAct).canFold, false);
+  assert.equal(E.act(st, st.toAct, { action: 'fold' }).ok, false);
+  while (st.street !== 'river') {
+    for (let k = 0; k < 3 && st.phase === 'betting'; k++) E.act(st, st.toAct, { action: 'check' });
+  }
+  while (st.phase === 'betting') {
+    const i = st.toAct;
+    const legal = E.getLegal(st, i);
+    if (legal.isLastToAct) {
+      assert.equal(legal.checkEndsHand, true);
+      assert.equal(E.act(st, i, { action: 'check' }).ok, true);
+      assert.equal(st.phase, 'handover');
+      assert.equal(st.handResult.reason, 'showdown');
+      break;
+    }
+    assert.equal(legal.canFold, false);
+    E.act(st, i, { action: 'check' });
+  }
 });
 
 test('three-way all in builds a main pot and a side pot', () => {

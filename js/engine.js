@@ -55,7 +55,7 @@ export function createMatch(players, rules = {}) {
 // ---------- helpers ----------
 
 function logLine(state, seat, text) {
-  const entry = { hand: state.handNumber, seat, text };
+  const entry = { hand: state.handNumber, street: state.street, pot: state.pot, seat, text };
   state.log.push(entry);
   state.handLog.push(entry);
   return entry;
@@ -166,6 +166,9 @@ export function getLegal(state, i) {
   // acted = this seat already acted since the last full raise, so a short all-in does not reopen raising.
   const canRaise = maxTo > state.currentBet && !s.acted && othersCanRespond;
   const minRaiseTo = canRaise ? Math.max(state.currentBet + state.lastRaiseSize, state.currentBet + 1) : null;
+  const otherActionsRemain = state.seats.some((o) => o.seat !== i && needsAction(state, o.seat));
+  const isLastToAct = !otherActionsRemain;
+  const checkRunsOut = isLastToAct && actorsLeft(state).length <= 1;
   return {
     seat: i,
     stack: s.stack,
@@ -174,7 +177,7 @@ export function getLegal(state, i) {
     currentBet: state.currentBet,
     toCall: owed,
     callAmount: Math.min(owed, s.stack),
-    canFold: true,
+    canFold: owed > 0,
     canCheck: owed === 0,
     canCall: owed > 0,
     canRaise,
@@ -182,6 +185,10 @@ export function getLegal(state, i) {
     maxRaiseTo: canRaise ? maxTo : null,
     allInTo: maxTo,
     isAllInCall: owed > 0 && owed >= s.stack,
+    street: state.street,
+    isLastToAct,
+    checkRunsOut,
+    checkEndsHand: isLastToAct && (state.street === 'river' || checkRunsOut),
   };
 }
 
@@ -203,6 +210,7 @@ export function act(state, i, decision) {
 
   let norm = null;
   if (action === 'fold') {
+    if (!legal.canFold) return { ok: false, error: 'You cannot fold when checking is free. Check or bet.' };
     norm = { type: 'fold' };
   } else if (action === 'check') {
     if (!legal.canCheck) return { ok: false, error: `You cannot check: ${legal.toCall} chips are owed. Fold, call, or raise.` };

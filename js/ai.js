@@ -1,7 +1,7 @@
 // js/ai.js — prompts, Ollama chat calls, reply parsing, memory notes, and demo players.
 
-import { evaluate, cardLabel, rankOf } from './poker.js';
-import { STREET_LABELS } from './engine.js';
+import { evaluate, cardLabel, rankOf, suitOf, freshDeck, RANK_CHARS } from './poker.js';
+import { STREET_LABELS, STREETS } from './engine.js';
 
 export const DEFAULT_BASE_URL = 'http://localhost:11434';
 export const SERVER_CANDIDATES = [
@@ -30,7 +30,7 @@ const DECISION_SCHEMA = {
   type: 'object',
   properties: {
     thought: { type: 'string' },
-    action: { type: 'string', enum: ['fold', 'check', 'call', 'raise', 'all_in'] },
+    action: { type: 'string', enum: ['fold', 'check', 'call', 'bet', 'raise', 'all_in'] },
     raise_to: { type: 'integer' },
   },
   required: ['thought', 'action'],
@@ -140,22 +140,95 @@ async function chatWithFallback({ provider = 'ollama', baseUrl, body, signal, on
 // ---------- prompt building ----------
 
 export function describeLegal(legal) {
-  const lines = ['- fold: give up your hand'];
-  if (legal.canCheck) lines.push('- check: pass and pay nothing');
-  if (legal.canCall) {
-    lines.push(legal.isAllInCall
-      ? `- call ${legal.callAmount}: put in your last ${legal.callAmount} chips and go all in`
-      : `- call ${legal.callAmount}: match the current bet`);
-  }
-  if (legal.canRaise) {
-    if (legal.minRaiseTo >= legal.maxRaiseTo) {
-      lines.push(`- raise to ${legal.maxRaiseTo}: go all in`);
-    } else {
-      lines.push(`- raise to X: X is your TOTAL bet this round after raising. X must be from ${legal.minRaiseTo} to ${legal.maxRaiseTo}. The current bet is ${legal.currentBet}.`);
+  const toCall = Number(legal.toCall ?? legal.callAmount ?? 0);
+  const lines = [];
+  if (toCall === 0) {
+    if (legal.canCheck) {
+      let outcome = 'passes action to the next player';
+      if (legal.isLastToAct && legal.checkEndsHand) outcome = 'ends the hand immediately and goes to showdown; no later betting action';
+      else if (legal.isLastToAct) outcome = 'closes this betting street; the next community card is dealt';
+      lines.push(`- CHECK: pay 0; ${outcome}`);
     }
-    lines.push(`- all_in: raise to ${legal.maxRaiseTo} and put in all your chips`);
+    if (legal.canRaise) lines.push(`- BET: choose a total street bet from ${legal.minRaiseTo} to ${legal.maxRaiseTo} chips (send action "bet" and raise_to as that total)`);
+  } else {
+    if (legal.canFold) lines.push('- FOLD: give up this hand and pay no more');
+    if (legal.canCall) lines.push(legal.isAllInCall
+      ? `- CALL ${legal.callAmount}: put in your last ${legal.callAmount} chips and go all in`
+      : `- CALL ${legal.callAmount}: match the current bet`);
+    if (legal.canRaise) lines.push(`- RAISE: choose a total street bet from ${legal.minRaiseTo} to ${legal.maxRaiseTo} chips (send action "raise" and raise_to as that total)`);
   }
+  if (!lines.length) lines.push('- No betting action is available; this hand is resolving.');
   return lines.join('\n');
+}
+
+const pluralRank = (rank, count) => `${RANK_CHARS[rank]}${count === 1 ? '' : 's'} ×${count}`;
+
+export function summarizeStreetHistory(state) {
+  const currentIndex = Math.max(0, STREETS.indexOf(state.street));
+  const streets = STREETS.slice(0, currentIndex + 1);
+  return streets.map((street, index) => {
+    const title = STREET_LABELS[street];
+    const deal = state.handLog.find((e) => e.street === street && e.seat === null && e.text.startsWith(`${title}:`));
+    const boardPart = deal ? ` ${deal.text.slice(title.length + 1).split(' — ')[0].trim()}` : '';
+    const actions = state.handLog.filter((e) => e.street === street && e.seat !== null && !/posts the (small|big) blind/.test(e.text)).map((e) => `${state.seats[e.seat].name} ${e.text}`);
+    const nextStreet = streets[index + 1];
+    const nextDeal = nextStreet && state.handLog.find((e) => e.street === nextStreet && e.seat === null && e.text.startsWith(`${STREET_LABELS[nextStreet]}:`));
+    const pot = nextDeal ? nextDeal.pot : state.pot;
+    return `${title}${boardPart}: ${actions.length ? actions.join('; ') : 'no actions'} (pot ${pot})`;
+  }).join('\n');
+}
+
+export function computeHandFacts(state, seatIndex) {
+  const seat = state.seats[seatIndex];
+  const known = [...seat.hole, ...state.board];
+  const remainingToDeal = Math.max(0, 5 - state.board.length);
+  let evaluation = null;
+  let madeHand = 'Not available until the flop';
+  if (known.length >= 5) {
+    evaluation = evaluate(known);
+    const counts = new Map();
+    for (const card of evaluation.best5) counts.set(rankOf(card), (counts.get(rankOf(card)) || 0) + 1);
+    const bestFive = [...evaluation.best5].sort((a, b) => (counts.get(rankOf(b)) - counts.get(rankOf(a))) || (rankOf(b) - rankOf(a)));
+    madeHand = `${evaluation.name}; best five: ${bestFive.map(cardLabel).join(' ')}`;
+  }
+
+  const byRank = new Map();
+  for (const card of state.board) byRank.set(rankOf(card), (byRank.get(rankOf(card)) || 0) + 1);
+  const pairedRanks = [...byRank.entries()].filter(([, count]) => count > 1).sort((a, b) => b[1] - a[1] || b[0] - a[0]);
+  const boardPairs = pairedRanks.length
+    ? pairedRanks.map(([rank, count]) => pluralRank(rank, count)).join(', ')
+    : 'none';
+  const sharedTrips = pairedRanks.filter(([, count]) => count >= 3).map(([rank, count]) => `every player shares at least ${pluralRank(rank, count)}`).join('; ');
+
+  let flushOuts = 0;
+  let straightOuts = 0;
+  if (state.street === 'flop' || state.street === 'turn') {
+    const suits = new Map();
+    for (const card of known) suits.set(suitOf(card), (suits.get(suitOf(card)) || 0) + 1);
+    if (!(evaluation && evaluation.cat >= 5)) {
+      for (const [suit, count] of suits) if (count === 4) flushOuts = Math.max(flushOuts, 13 - count);
+    }
+    if (!(evaluation && (evaluation.cat === 4 || evaluation.cat === 8))) {
+      for (const card of freshDeck()) {
+        if (known.includes(card)) continue;
+        const result = evaluate([...known, card]);
+        if (result.cat === 4 || result.cat === 8) straightOuts++;
+      }
+    }
+  }
+  const draws = remainingToDeal === 0
+    ? 'none; river is final and no cards remain to be dealt'
+    : state.street === 'preflop'
+      ? 'not counted before the flop'
+      : `flush outs on next card: ${flushOuts}; straight outs on next card: ${straightOuts}`;
+  return {
+    madeHand,
+    boardPairs,
+    sharedTrips,
+    remainingToDeal,
+    draws,
+    board: state.board.map(cardLabel).join(' ') || '(none)',
+  };
 }
 
 export function buildDecisionMessages({ state, seat: idx, legal, memory = '', recentHands = [] }) {
@@ -169,6 +242,7 @@ export function buildDecisionMessages({ state, seat: idx, legal, memory = '', re
     '',
     'Your private notes from earlier hands (about yourself and your opponents):',
     (memory && memory.trim()) || '(empty — you have no notes yet)',
+    'Older memory notes are hypotheses. They never override the exact engine hand facts and legal actions in the current prompt.',
   ];
   if (recentHands.length) {
     system.push('', 'How the last hands of this match went for you:');
@@ -177,16 +251,21 @@ export function buildDecisionMessages({ state, seat: idx, legal, memory = '', re
   system.push(
     '',
     'Answer with ONLY one JSON object in this exact shape:',
-    '{"thought": "your reasoning here", "action": "fold | check | call | raise | all_in", "raise_to": 0}',
+    '{"thought": "your reasoning here", "action": "fold | check | call | bet | raise | all_in", "raise_to": 0}',
     '- "thought": one or two short sentences in first person: your read and why you pick this move.',
-    '- "action": one of fold, check, call, raise, all_in. Only pick a move that is legal for you.',
-    '- "raise_to": for action raise or all_in, the TOTAL chips your bet this round will be after you raise (not the extra amount). For other actions write 0.'
+    '- "action": choose only one action listed under Your legal actions right now.',
+    '- "raise_to": for bet, raise, or all_in, the TOTAL chips your bet this round will be after the move (not the extra amount). For other actions write 0.'
   );
 
   const lines = [];
   lines.push(`Hand ${state.handNumber} of ${r.maxHands} — ${STREET_LABELS[state.street]} — blinds ${r.smallBlind}/${r.bigBlind}`);
   lines.push(`Your hole cards: ${seat.hole.map(cardLabel).join(' ')}`);
   lines.push(`Community cards: ${state.board.length ? state.board.map(cardLabel).join(' ') : '(none yet)'}`);
+  const facts = computeHandFacts(state, idx);
+  lines.push(`Engine hand facts: ${facts.madeHand}`);
+  lines.push(`Board pair facts: ${facts.boardPairs}${facts.sharedTrips ? `; ${facts.sharedTrips}` : ''}`);
+  lines.push(`Cards remaining to be dealt: ${facts.remainingToDeal}`);
+  lines.push(`Draw facts: ${facts.draws}`);
   lines.push(`Pot: ${state.pot} chips. It costs ${legal.callAmount} chips to call.`);
   lines.push('Table (clockwise, starting with you):');
   for (let k = 0; k < state.seats.length; k++) {
@@ -204,8 +283,8 @@ export function buildDecisionMessages({ state, seat: idx, legal, memory = '', re
     if (s.bet > 0) line += `, ${s.bet} bet this round`;
     lines.push(line);
   }
-  lines.push('This hand so far:');
-  for (const e of state.handLog) lines.push(`- ${e.seat === null ? e.text : `${state.seats[e.seat].name} ${e.text}`}`);
+  lines.push('Street history (engine-recorded actions):');
+  lines.push(summarizeStreetHistory(state));
   lines.push('', 'Your legal actions right now:', describeLegal(legal), '', 'What is your move?');
 
   return [
@@ -314,17 +393,21 @@ export async function decide({
 
 // ---------- memory notes ----------
 
-export function buildMemoryMessages({ name, opponents, memory = '', handSummary }) {
+export function buildMemoryMessages({ name, opponents, memory = '', handSummary, verifiedShowdownHands = [] }) {
   const system = [
     `You are ${name}, a poker player at a 3-player No-Limit Hold'em table. You keep a short private notebook to improve your game.`,
     "Write honest, specific notes about your own play and about your opponents' strengths and weaknesses. Maximum 150 words. Plain text only, no markdown.",
+    'The engine-verified hand facts below are authoritative. Never invent or infer an opponent hand. Only describe an opponent hand if its shown cards and computed hand name appear in the verified showdown facts. Remove any old note that conflicts with these facts.',
     'Use this layout:',
     'SELF: ...',
     ...opponents.map((o) => `${o.toUpperCase()}: ...`),
   ].join('\n');
   const user = [
-    'Latest hand:',
+    'Latest hand — engine-verified facts and actions:',
     handSummary,
+    `Verified showdown hands: ${verifiedShowdownHands.length
+      ? verifiedShowdownHands.map((h) => `${h.name}: ${h.hole.map(cardLabel).join(' ')} (${h.handName})`).join('; ')
+      : 'none; no opponent cards were shown'}`,
     '',
     'Your notes so far:',
     (memory && memory.trim()) || '(none yet)',
@@ -337,8 +420,23 @@ export function buildMemoryMessages({ name, opponents, memory = '', handSummary 
   ];
 }
 
-export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE_URL, model, name, opponents, memory = '', handSummary, signal }) {
-  const messages = buildMemoryMessages({ name, opponents, memory, handSummary });
+const HAND_CLAIM = /\b(pair|two pair|three of a kind|trips|set|straight|flush|full house|four of a kind|quads|straight flush)\b/i;
+
+export function sanitizeMemoryNotes(text, { opponents = [], verifiedShowdownHands = [] } = {}) {
+  const shown = new Map(verifiedShowdownHands.map((h) => [h.name.toLowerCase(), h]));
+  return String(text || '').split('\n').map((line) => {
+    const match = line.match(/^\s*([^:]+):\s*(.*)$/);
+    if (!match || !HAND_CLAIM.test(match[2])) return line;
+    const opponent = opponents.find((name) => name.toLowerCase() === match[1].trim().toLowerCase());
+    if (!opponent) return line;
+    const fact = shown.get(opponent.toLowerCase());
+    if (!fact) return `${match[1].trim()}: no hand was shown; keep notes to observed actions.`;
+    return `${match[1].trim()}: engine showed ${fact.hole.map(cardLabel).join(' ')}; computed hand was ${fact.handName}.`;
+  }).join('\n').slice(0, 1600);
+}
+
+export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE_URL, model, name, opponents, memory = '', handSummary, verifiedShowdownHands = [], signal }) {
+  const messages = buildMemoryMessages({ name, opponents, memory, handSummary, verifiedShowdownHands });
   const timeout = AbortSignal.timeout(MEMORY_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let res;
@@ -357,7 +455,7 @@ export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE
   const data = await res.json();
   const text = String(data?.message?.content || '').trim();
   if (!text) throw new Error('Empty memory answer');
-  return text.slice(0, 1600);
+  return sanitizeMemoryNotes(text, { opponents, verifiedShowdownHands });
 }
 
 // ---------- demo players (no Ollama) ----------
