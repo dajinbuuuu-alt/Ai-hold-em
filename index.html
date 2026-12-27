@@ -56,12 +56,12 @@
   <dialog id="setupDialog" class="setup" aria-labelledby="setupTitle">
     <div class="setup-body">
       <h2 id="setupTitle">Set up the table</h2>
-      <p class="hint">Three models from your Ollama play against each other. You watch every card, thought, and bet.</p>
+      <p class="hint">Three local models play against each other. The game checks Ollama first, then other local servers.</p>
 
       <div class="conn-row">
         <span id="connDot" class="dot"></span>
         <span id="connText">Checking Ollama…</span>
-        <button type="button" id="btnRefresh" class="btn small ghost">Refresh models</button>
+        <button type="button" id="btnRefresh" class="btn small ghost">Retry</button>
       </div>
 
       <div class="seat-pick">
@@ -71,24 +71,6 @@
       </div>
 
       <label class="check"><input type="checkbox" id="demoChk"> Demo mode: scripted players, no Ollama needed</label>
-
-      <details class="advanced">
-        <summary>Advanced</summary>
-        <label>Ollama address <input id="ollamaUrl" type="url" value="http://localhost:11434" spellcheck="false"></label>
-      </details>
-
-      <details class="help">
-        <summary>Can Ollama connect to this page?</summary>
-        <ol>
-          <li>Ollama must be running on this computer.</li>
-          <li>Ollama only answers pages it knows. Add this page's address to <code>OLLAMA_ORIGINS</code> and restart Ollama.</li>
-          <li>Windows (PowerShell): <code>setx OLLAMA_ORIGINS "<span class="origin"></span>"</code>, then quit Ollama from the tray and open it again.</li>
-          <li>macOS: <code>launchctl setenv OLLAMA_ORIGINS "<span class="origin"></span>"</code>, then restart Ollama.</li>
-          <li>Linux: <code>OLLAMA_ORIGINS="<span class="origin"></span>" ollama serve</code></li>
-          <li>When this page runs on <code>http://localhost:3000</code>, no change is needed.</li>
-          <li>Use Chrome, Edge, or Firefox. Safari can block pages that call localhost.</li>
-        </ol>
-      </details>
 
       <p class="error" id="setupError" hidden></p>
 

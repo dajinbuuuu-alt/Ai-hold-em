@@ -4,6 +4,11 @@ import { evaluate, cardLabel, rankOf } from './poker.js';
 import { STREET_LABELS } from './engine.js';
 
 export const DEFAULT_BASE_URL = 'http://localhost:11434';
+export const SERVER_CANDIDATES = [
+  { provider: 'ollama', baseUrl: 'http://localhost:11434' },
+  { provider: 'ollama', baseUrl: 'http://127.0.0.1:8790' },
+  { provider: 'openai', baseUrl: 'http://127.0.0.1:8000/v1' },
+];
 const DECISION_TIMEOUT_MS = 240000;
 const MEMORY_TIMEOUT_MS = 120000;
 
@@ -11,8 +16,8 @@ export const isThinkingModel = (model) => /qwen3|qwq/i.test(String(model || ''))
 
 const trimUrl = (u) => String(u || DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
 
-function networkHelp(baseUrl) {
-  return `Cannot reach Ollama at ${trimUrl(baseUrl)}. Check that Ollama is running, and that OLLAMA_ORIGINS allows this page (see Setup).`;
+function localApi(path) {
+  return `${location.origin}/_local/${path}`;
 }
 
 function abortError() {
@@ -34,37 +39,35 @@ const DECISION_SCHEMA = {
 // ---------- Ollama ----------
 
 export async function listModels(baseUrl = DEFAULT_BASE_URL, signal) {
-  let res;
-  try {
-    res = await fetch(`${trimUrl(baseUrl)}/api/tags`, { signal });
-  } catch (e) {
-    if (e.name === 'AbortError') throw e;
-    throw new Error(networkHelp(baseUrl));
-  }
-  if (!res.ok) throw new Error(`Ollama answered ${res.status} at ${trimUrl(baseUrl)}/api/tags`);
-  const data = await res.json();
-  return (data.models || []).map((m) => m.name).filter(Boolean).sort((a, b) => a.localeCompare(b));
+  const result = await discoverModels(signal);
+  return result.models.filter((m) => m.baseUrl === trimUrl(baseUrl)).map((m) => m.name);
 }
 
-async function chatStream({ baseUrl, body, signal, timeoutMs, onDelta }) {
+export async function discoverModels(signal) {
+  const res = await fetch(localApi('discover'), { signal });
+  if (!res.ok) throw new Error(`Local model discovery failed (${res.status}).`);
+  return res.json();
+}
+
+async function chatStream({ provider = 'ollama', baseUrl, body, signal, timeoutMs, onDelta }) {
   const timeout = AbortSignal.timeout(timeoutMs);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let res;
   try {
-    res = await fetch(`${trimUrl(baseUrl)}/api/chat`, {
+    res = await fetch(localApi('chat'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ provider, baseUrl: trimUrl(baseUrl), body }),
       signal: combined,
     });
   } catch (e) {
     if (e.name === 'TimeoutError') throw e;
     if (e.name === 'AbortError' || signal?.aborted) throw abortError();
-    throw new Error(networkHelp(baseUrl));
+    throw new Error(`Could not contact local model bridge for ${trimUrl(baseUrl)}.`);
   }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    const err = new Error(`Ollama error ${res.status}: ${text.slice(0, 200)}`);
+    const err = new Error(`${provider === 'ollama' ? 'Ollama' : 'OpenAI-style server'} error ${res.status}: ${text.slice(0, 200)}`);
     err.status = res.status;
     throw err;
   }
@@ -110,11 +113,11 @@ async function chatStream({ baseUrl, body, signal, timeoutMs, onDelta }) {
 }
 
 // Drops "think" or "format" when Ollama rejects them (older versions, models without thinking).
-async function chatWithFallback({ baseUrl, body, signal, onDelta, timeoutMs }) {
+async function chatWithFallback({ provider = 'ollama', baseUrl, body, signal, onDelta, timeoutMs }) {
   let b = { ...body, stream: true };
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      return await chatStream({ baseUrl, body: b, signal, timeoutMs, onDelta });
+      return await chatStream({ provider, baseUrl, body: b, signal, timeoutMs, onDelta });
     } catch (e) {
       if (e.name === 'AbortError' || e.name === 'TimeoutError') throw e;
       const msg = String(e.message || '').toLowerCase();
@@ -259,6 +262,7 @@ export function parseDecision(content) {
 // ---------- one decision ----------
 
 export async function decide({
+  provider = 'ollama',
   baseUrl = DEFAULT_BASE_URL,
   model,
   think = false,
@@ -278,7 +282,7 @@ export async function decide({
 
   let out;
   try {
-    out = await chatWithFallback({ baseUrl, body: baseBody, signal, onDelta, timeoutMs: DECISION_TIMEOUT_MS });
+    out = await chatWithFallback({ provider, baseUrl, body: baseBody, signal, onDelta, timeoutMs: DECISION_TIMEOUT_MS });
   } catch (e) {
     if (e.name === 'AbortError' && signal?.aborted) throw e;
     const why = e.name === 'TimeoutError' ? `timed out after ${Math.round(DECISION_TIMEOUT_MS / 1000)} s` : e.message;
@@ -295,7 +299,7 @@ export async function decide({
       content: `Your reply could not be used (${parsed.error}). Reply with ONLY the JSON object, for example: {"thought": "I call because the price is good.", "action": "call", "raise_to": 0}`,
     });
     try {
-      const second = await chatWithFallback({ baseUrl, body: { ...baseBody, messages }, signal, onDelta, timeoutMs: DECISION_TIMEOUT_MS });
+      const second = await chatWithFallback({ provider, baseUrl, body: { ...baseBody, messages }, signal, onDelta, timeoutMs: DECISION_TIMEOUT_MS });
       out = { thinking: out.thinking + second.thinking, content: second.content };
       parsed = parseDecision(second.content);
     } catch (e) {
@@ -333,22 +337,23 @@ export function buildMemoryMessages({ name, opponents, memory = '', handSummary 
   ];
 }
 
-export async function updateMemory({ baseUrl = DEFAULT_BASE_URL, model, name, opponents, memory = '', handSummary, signal }) {
+export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE_URL, model, name, opponents, memory = '', handSummary, signal }) {
   const messages = buildMemoryMessages({ name, opponents, memory, handSummary });
   const timeout = AbortSignal.timeout(MEMORY_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let res;
   try {
-    res = await fetch(`${trimUrl(baseUrl)}/api/chat`, {
+    res = await fetch(localApi('chat'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, stream: false, think: false, options: { temperature: 0.3 } }),
+      body: JSON.stringify({ provider, baseUrl: trimUrl(baseUrl), body: { model, messages, stream: false, think: false, options: { temperature: 0.3 } } }),
       signal: combined,
     });
-  } catch {
-    throw new Error(networkHelp(baseUrl));
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+    throw new Error(`Could not contact local model bridge for ${trimUrl(baseUrl)}.`);
   }
-  if (!res.ok) throw new Error(`Ollama error ${res.status} while updating memory`);
+  if (!res.ok) throw new Error(`Model server error ${res.status} while updating memory`);
   const data = await res.json();
   const text = String(data?.message?.content || '').trim();
   if (!text) throw new Error('Empty memory answer');
