@@ -150,9 +150,30 @@ function premiumHole(hole) {
   return pair || aceKing;
 }
 
+function isWeakAceOffsuit(hole) {
+  if (!hole || hole.length !== 2) return false;
+  const ranks = hole.map(rankOf).sort((a, b) => b - a);
+  return ranks[0] === 12 && ranks[1] <= 7 && suitOf(hole[0]) !== suitOf(hole[1]);
+}
+
+function holeHandCode(hole) {
+  if (!hole || hole.length !== 2) return '';
+  const r0 = rankOf(hole[0]);
+  const r1 = rankOf(hole[1]);
+  const hi = Math.max(r0, r1);
+  const lo = Math.min(r0, r1);
+  const c0 = RANK_CHARS[hi] === '10' ? 'T' : RANK_CHARS[hi];
+  const c1 = RANK_CHARS[lo] === '10' ? 'T' : RANK_CHARS[lo];
+  if (hi === lo) return `${c0}${c1}`;
+  return `${c0}${c1}${suitOf(hole[0]) === suitOf(hole[1]) ? 's' : 'o'}`;
+}
+
 function addSizeAction(actions, key, amount, maxTarget, minTarget, mode) {
   const target = Math.min(maxTarget, Math.floor(amount));
-  if (target >= minTarget) actions.push({ key, amount: target, mode });
+  if (target < minTarget) return;
+  const entry = { key, amount: target, mode };
+  if (target >= maxTarget) entry.all_in = true;
+  actions.push(entry);
 }
 
 export function buildLegalActions(state, seatIndex) {
@@ -165,7 +186,11 @@ export function buildLegalActions(state, seatIndex) {
   const actions = [];
   if (legal.toCall > 0) actions.push({ key: 'fold', amount: 0, mode: 'fold' });
   else actions.push({ key: 'check', amount: 0, mode: 'check' });
-  if (legal.toCall > 0 && legal.canCall) actions.push({ key: 'call', amount: legal.toCall, pay_amount: legal.callAmount, mode: 'call' });
+  if (legal.toCall > 0 && legal.canCall) {
+    const callEntry = { key: 'call', amount: legal.toCall, pay_amount: legal.callAmount, mode: 'call' };
+    if (legal.isAllInCall) callEntry.all_in = true;
+    actions.push(callEntry);
+  }
 
   if (legal.canRaise) {
     const preflop = state.street === 'preflop';
@@ -176,7 +201,9 @@ export function buildLegalActions(state, seatIndex) {
         : legal.currentBet + state.pot * 1.5
       : maxTarget;
     const cappedMax = Math.min(maxTarget, Math.floor(riskCap));
-    if (preflop) {
+    if (stackInBb <= 1) {
+      actions.push({ key: 'all_in', amount: maxTarget, mode: 'all_in', all_in: true });
+    } else if (preflop) {
       const base = Math.max(legal.currentBet, bigBlind);
       addSizeAction(actions, 'raise_3x', 3 * base, cappedMax, legal.minRaiseTo, 'raise');
       const potTarget = legal.currentBet + state.pot + legal.callAmount;
@@ -189,9 +216,7 @@ export function buildLegalActions(state, seatIndex) {
       const potRaise = legal.currentBet + state.pot + legal.callAmount;
       addSizeAction(actions, 'bet_pot', potRaise, cappedMax, legal.minRaiseTo, 'raise');
     }
-    if (allowAllIn) actions.push({ key: 'all_in', amount: maxTarget, mode: 'all_in' });
-  } else if (allowAllIn && legal.isAllInCall) {
-    actions.push({ key: 'all_in', amount: legal.callAmount, mode: 'call' });
+    if (allowAllIn && !actions.some((a) => a.key === 'all_in')) actions.push({ key: 'all_in', amount: maxTarget, mode: 'all_in', all_in: true });
   }
   return actions;
 }
@@ -208,9 +233,14 @@ export function buildDecisionState(state, seatIndex, legalActions = buildLegalAc
   const bigBlind = state.blindAmounts?.bigBlind || state.rules.bigBlind;
   const legal = getLegal(state, seatIndex);
   const callAmount = legal.callAmount;
-  const potOdds = callAmount > 0 ? callAmount / (state.pot + callAmount) * 100 : 0;
+  const targetCommitted = seat.committed + callAmount;
+  const maxWinnablePot = callAmount > 0
+    ? state.seats.reduce((sum, s) => sum + Math.min(s.committed, targetCommitted), callAmount)
+    : state.pot;
+  const potOdds = callAmount > 0 && maxWinnablePot > 0 ? callAmount / maxWinnablePot * 100 : 0;
   const facts = computeHandFacts(state, seatIndex);
   const opponentStats = Object.fromEntries(otherSeats.map((s) => [s.name, safeStats(s)]));
+  const streetHistory = summarizeStreetHistory(state).split('\n').filter(Boolean);
   return {
     hand_number: state.handNumber,
     total_hands: state.rules.maxHands,
@@ -218,12 +248,20 @@ export function buildDecisionState(state, seatIndex, legalActions = buildLegalAc
     position,
     active_opponents_count: liveOpponents.length,
     acts_first_postflop: headsUpVsSmallBlind && state.street !== 'preflop',
+    is_last_to_act: legal.isLastToAct,
+    check_closes_street: legal.canCheck && legal.isLastToAct && !legal.checkEndsHand,
+    check_ends_hand: legal.canCheck && legal.checkEndsHand,
     hole_cards: seat.hole.map(cardLabel),
+    hole_hand_type: holeHandCode(seat.hole),
     board_cards: state.street === 'preflop' ? [] : state.board.map(cardLabel),
+    street_history: streetHistory,
     pot_size: state.pot,
     current_bet: state.currentBet,
     to_call: legal.toCall,
+    pay_amount: callAmount,
+    is_all_in_call: legal.isAllInCall,
     pot_odds_pct: Math.round(potOdds * 10) / 10,
+    pot_odds_meaning: callAmount > 0 ? 'break-even equity needed to call; lower % means a cheaper call' : 'free check (0% needed)',
     stack: seat.stack,
     stack_in_bb: Math.round((seat.stack / bigBlind) * 10) / 10,
     legal_actions: legalActions,
@@ -231,6 +269,7 @@ export function buildDecisionState(state, seatIndex, legalActions = buildLegalAc
     engine_hand_facts: {
       made_hand: facts.madeHand,
       board_pairs: facts.boardPairs,
+      shared_board_hand: facts.sharedBoardHand || 'none',
       shared_trips: facts.sharedTrips || 'none',
       cards_remaining: facts.remainingToDeal,
       draws: facts.draws,
@@ -354,6 +393,11 @@ export function computeHandFacts(state, seatIndex) {
     ? pairedRanks.map(([rank, count]) => pluralRank(rank, count)).join(', ')
     : 'none';
   const sharedTrips = pairedRanks.filter(([, count]) => count >= 3).map(([rank, count]) => `every player shares at least ${pluralRank(rank, count)}`).join('; ');
+  const sharedBoardHand = pairedRanks.length
+    ? pairedRanks.map(([rank, count]) => count >= 3
+      ? `every player shares at least ${pluralRank(rank, count)}`
+      : `every player shares the board pair of ${pluralRank(rank, count)} (you only beat others with a higher hand or better kicker)`).join('; ')
+    : '';
 
   let flushOuts = 0;
   let straightOuts = 0;
@@ -379,6 +423,7 @@ export function computeHandFacts(state, seatIndex) {
   return {
     madeHand,
     boardPairs,
+    sharedBoardHand,
     sharedTrips,
     remainingToDeal,
     draws,
@@ -387,17 +432,25 @@ export function computeHandFacts(state, seatIndex) {
 }
 
 export function buildDecisionMessages({ state, seat: idx, legalActions = buildLegalActions(state, idx) }) {
+  const seat = state.seats[idx];
   const stateBlock = buildDecisionState(state, idx, legalActions);
   const system = [
-    'You are a Texas Hold’em player. Choose one action using only the provided state block and numeric opponent_stats.',
-    'Do not invent cards, betting history, streets, or facts. Do not reason about community cards that are not in board_cards.',
-    'At 50 or more big blinds, offsuit weak aces A2o through A9o are call or small-pot hands, not value jams.',
+    'You are a Texas Hold’em player. Choose one action using only the provided STATE object and numeric opponent_stats.',
+    'Do not invent cards, betting history, streets, draws, or facts. Use hole_cards, hole_hand_type, street_history, and engine_hand_facts exactly as given.',
+    'pot_odds_pct is the minimum equity % needed to break even on a call (lower % = cheaper price; 0% = free check). Amounts are in chips, not big blinds.',
+    'When shared_board_hand is not "none", every player shares those board cards; do not treat a bare board pair as a strong unique hand.',
+    'When check_ends_hand is true, checking ends the hand immediately at showdown. When check_closes_street is true, checking deals the next street. On the River (cards_remaining: 0), no more cards are dealt — never talk about seeing the next card.',
     'Heads-up post-flop, the big blind acts first against the small blind. Use acts_first_postflop and position exactly as provided.',
-    'Use only a key listed in legal_actions. Never add a chip amount or change the action key.',
-    'Return exactly one JSON object with string fields thought and action, for example {"thought":"I check to see the next card.","action":"check"}. No markdown or extra fields.',
-  ].join('\n');
+  ];
+  if (stateBlock.stack_in_bb >= 50 && isWeakAceOffsuit(seat.hole)) {
+    system.push('Your hand is a weak offsuit ace (A2o-A9o) at 50+ big blinds: prefer calling or small pots over big raises or shoves.');
+  }
+  system.push(
+    'Use only a key listed in legal_actions. Never add a chip amount or extra JSON fields.',
+    'Return one JSON object with string fields thought and action only, matching the schema: {"thought":"<one short grounded reason>","action":"<KEY from legal_actions>"}. No markdown.',
+  );
   return [
-    { role: 'system', content: system },
+    { role: 'system', content: system.join('\n') },
     { role: 'user', content: `STATE (authoritative key-value data):\n${JSON.stringify(stateBlock, null, 2)}` },
   ];
 }

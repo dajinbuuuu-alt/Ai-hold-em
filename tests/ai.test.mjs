@@ -219,3 +219,67 @@ test('only Qwen 3 runs with thinking on', () => {
   assert.equal(isThinkingModel('dolphin3:8b'), false);
   assert.equal(isThinkingModel('dolphin-mistral:7b'), false);
 });
+
+test('decision state includes street history, hand code, board-pair warning, check outcomes, and scoped weak-ace rule', () => {
+  const st = E.createMatch([{ name: 'Ana' }, { name: 'Bob' }, { name: 'Cid' }]);
+  E.startHand(st);
+  st.seats[0].hole = [makeCard('J', 'd'), makeCard('2', 's')];
+  const noAceMsg = buildDecisionMessages({ state: st, seat: 0 });
+  assert.doesNotMatch(noAceMsg[0].content, /weak offsuit ace|A2o-A9o/i);
+  assert.doesNotMatch(noAceMsg[0].content, /I check to see the next card/i);
+  const preState = buildDecisionState(st, 0);
+  assert.equal(preState.hole_hand_type, 'J2o');
+  assert.ok(Array.isArray(preState.street_history) && preState.street_history.length === 1);
+
+  st.seats[0].hole = [makeCard('A', 's'), makeCard('5', 'd')];
+  const weakAceMsg = buildDecisionMessages({ state: st, seat: 0 });
+  assert.match(weakAceMsg[0].content, /weak offsuit ace/i);
+
+  st.seats[0].hole = [makeCard('8', 'h'), makeCard('A', 'h')];
+  assert.equal(buildDecisionState(st, 0).hole_hand_type, 'A8s');
+  assert.doesNotMatch(buildDecisionMessages({ state: st, seat: 0 })[0].content, /weak offsuit ace/i);
+
+  st.seats[0].hole = [makeCard('10', 'd'), makeCard('7', 'h')];
+  st.board = [makeCard('K', 'h'), makeCard('8', 'd'), makeCard('8', 's')];
+  st.street = 'flop';
+  const pairedFacts = computeHandFacts(st, 0);
+  assert.match(pairedFacts.sharedBoardHand, /every player shares the board pair of 8s ×2/i);
+  assert.equal(pairedFacts.sharedTrips, '');
+});
+
+test('short-stack all-in pot odds exclude unwinnable side pots and do not duplicate call/all_in', () => {
+  const st = E.createMatch([{ name: 'Ana' }, { name: 'Bob' }, { name: 'Cid' }]);
+  E.startHand(st);
+  // Ana faces a 500 bet with only 50 chips left (uncalled 450 cannot be won).
+  st.seats[0].committed = 50;
+  st.seats[0].bet = 50;
+  st.seats[0].stack = 50;
+  st.seats[1].committed = 500;
+  st.seats[1].bet = 500;
+  st.seats[1].stack = 500;
+  st.seats[2].folded = true;
+  st.seats[2].committed = 0;
+  st.seats[2].bet = 0;
+  st.pot = 550;
+  st.currentBet = 500;
+  st.toAct = 0;
+  const actions = buildLegalActions(st, 0);
+  assert.equal(actions.filter((a) => a.key === 'all_in').length, 0);
+  const call = actions.find((a) => a.key === 'call');
+  assert.equal(call.all_in, true);
+  const dState = buildDecisionState(st, 0, actions);
+  assert.equal(dState.pay_amount, 50);
+  assert.equal(dState.is_all_in_call, true);
+  assert.equal(dState.pot_odds_pct, 25);
+
+  // Tiny stack (<= 1 BB) facing check offers all_in instead of mislabeled bet_half_pot.
+  st.seats[0].stack = 2;
+  st.seats[0].bet = 0;
+  st.seats[1].bet = 0;
+  st.seats[1].allIn = false;
+  st.currentBet = 0;
+  st.pot = 120;
+  st.street = 'turn';
+  const tinyActions = buildLegalActions(st, 0);
+  assert.deepEqual(tinyActions.map((a) => a.key), ['check', 'all_in']);
+});
