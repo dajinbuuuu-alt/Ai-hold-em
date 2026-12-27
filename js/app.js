@@ -487,6 +487,9 @@ async function updateMemories(runId) {
         opponents,
         memory: store.getNotes(s.model),
         handSummary: hand.perSeat[s.seat],
+        verifiedShowdownHands: hand.result.wentToShowdown
+          ? hand.result.reveals.filter((r) => r.seat !== s.seat).map((r) => ({ name: state.seats[r.seat].name, hole: r.hole, handName: r.handName }))
+          : [],
         signal: abortCtl?.signal,
       });
       if (runId !== currentRun) return;
