@@ -39,7 +39,8 @@ let memoryBusy = [false, false, false];
 let lastLogLen = 0;
 let seatEls = [];
 let panelEls = [];
-let ollamaModels = [];
+let availableModels = [];
+let autoStartOnDiscovery = true;
 let setupReq = 0;
 let toastTimer = null;
 
@@ -429,7 +430,8 @@ async function playOneAction(runId) {
   const ask = (retry) => (cfg.demo
     ? ai.demoDecide({ state, seat: i, legal, onDelta, signal: abortCtl?.signal })
     : ai.decide({
-      baseUrl: cfg.baseUrl,
+      baseUrl: seat.baseUrl || cfg.baseUrl,
+      provider: seat.provider || cfg.provider || 'ollama',
       model: seat.model,
       state,
       seat: i,
@@ -478,7 +480,8 @@ async function updateMemories(runId) {
     try {
       const opponents = state.seats.filter((o) => o !== s).map((o) => o.name);
       const notes = await ai.updateMemory({
-        baseUrl: cfg.baseUrl,
+        baseUrl: s.baseUrl || cfg.baseUrl,
+        provider: s.provider || cfg.provider || 'ollama',
         model: s.model,
         name: s.name,
         opponents,
@@ -548,20 +551,20 @@ async function playMatch(runId) {
 function pickModels(models, saved) {
   const out = [null, null, null];
   const used = new Set();
-  saved.forEach((name, i) => {
-    if (name && models.includes(name) && !used.has(name)) {
-      out[i] = name;
-      used.add(name);
+  saved.forEach((id, i) => {
+    if (id && models.some((m) => m.id === id) && !used.has(id)) {
+      out[i] = id;
+      used.add(id);
     }
   });
   const prefs = [/qwen3/i, /dolphin.*7b/i, /dolphin.*8b/i];
-  const choose = (re) => models.find((m) => re.test(m) && !used.has(m)) || models.find((m) => !used.has(m)) || null;
+  const choose = (re) => models.find((m) => re.test(m.name) && !used.has(m.id)) || models.find((m) => !used.has(m.id)) || null;
   for (let i = 0; i < 3; i++) {
     if (!out[i]) {
       const m = choose(prefs[i]);
       if (m) {
-        out[i] = m;
-        used.add(m);
+        out[i] = m.id;
+        used.add(m.id);
       }
     }
   }
@@ -577,69 +580,70 @@ function showSetupError(message) {
 function syncDemoLock() {
   const demo = $('demoChk').checked;
   ['pick0', 'pick1', 'pick2'].forEach((id) => {
-    $(id).disabled = demo || !ollamaModels.length;
+    $(id).disabled = demo || !availableModels.length;
   });
+  $('btnStartMatch').disabled = !demo && availableModels.length < 3;
 }
 
 async function refreshModels() {
   const req = ++setupReq;
-  const baseUrl = $('ollamaUrl').value.trim() || ai.DEFAULT_BASE_URL;
   const dot = $('connDot');
   const text = $('connText');
   dot.className = 'dot wait';
-  text.textContent = 'Checking Ollama…';
+  text.textContent = 'Checking local model servers…';
   showSetupError('');
   try {
-    const models = await ai.listModels(baseUrl);
+    const result = await ai.discoverModels();
     if (req !== setupReq) return;
-    ollamaModels = models;
-    const picks = pickModels(models, setup.seats);
+    availableModels = result.models || [];
+    const picks = pickModels(availableModels, setup.seats);
     ['pick0', 'pick1', 'pick2'].forEach((id, i) => {
       const sel = $(id);
       sel.innerHTML = '';
-      if (!models.length) sel.append(new Option('No models found in Ollama', ''));
-      for (const m of models) sel.append(new Option(m, m));
+      if (!availableModels.length) sel.append(new Option('No local models found', ''));
+      for (const m of availableModels) sel.append(new Option(`${m.name} · ${m.label}`, m.id));
       sel.value = picks[i] || '';
     });
-    dot.className = 'dot ok';
-    text.textContent = models.length
-      ? `Ollama is running. Found ${models.length} model${models.length === 1 ? '' : 's'}.`
-      : 'Ollama is running, but it has no models.';
-    if (models.length < 3) showSetupError(`A match needs three different models. Ollama lists ${models.length}. Add models with "ollama pull", or use Demo mode.`);
+    dot.className = availableModels.length ? 'dot ok' : 'dot bad';
+    const found = result.servers?.filter((s) => s.ok).map((s) => `${s.label}: ${s.models.length} model${s.models.length === 1 ? '' : 's'}`) || [];
+    text.textContent = availableModels.length ? `Found ${availableModels.length} model${availableModels.length === 1 ? '' : 's'}${found.length ? ` (${found.join('; ')})` : ''}.` : 'No models found on the checked local servers.';
+    if (availableModels.length < 3) {
+      const checked = (result.servers || []).map((s) => `${s.label} ${s.ok ? `answered with ${s.models.length} model${s.models.length === 1 ? '' : 's'}` : 'did not answer'}`).join('; ');
+      showSetupError(`A match needs three different models. Checked Ollama at localhost:11434 and 127.0.0.1:8790, plus the OpenAI-style server at 127.0.0.1:8000/v1. ${checked || 'No server returned a model list'}. Start Ollama or one of those model servers, then press Retry. Demo mode works without a server.`);
+    }
     syncDemoLock();
+    if (autoStartOnDiscovery && availableModels.length >= 3) {
+      autoStartOnDiscovery = false;
+      startFromSetup();
+    }
   } catch (e) {
     if (req !== setupReq) return;
-    ollamaModels = [];
+    availableModels = [];
     dot.className = 'dot bad';
-    text.textContent = 'Could not list models from Ollama.';
-    showSetupError(e.message);
+    text.textContent = 'Could not check local model servers.';
+    showSetupError(`The game checked Ollama at localhost:11434 and 127.0.0.1:8790, plus 127.0.0.1:8000/v1, but model discovery failed (${e.message}). Start Ollama or the model server, then press Retry.`);
     ['pick0', 'pick1', 'pick2'].forEach((id, i) => {
       const sel = $(id);
       sel.innerHTML = '';
-      const names = [...new Set(setup.seats.filter(Boolean))];
-      if (!names.length) sel.append(new Option('No models from Ollama', ''));
-      for (const n of names) sel.append(new Option(n, n));
-      sel.value = setup.seats[i] && names.includes(setup.seats[i]) ? setup.seats[i] : names[0] || '';
+      sel.append(new Option('No local models found', ''));
+      sel.value = '';
     });
     syncDemoLock();
   }
 }
 
 function openSetup() {
-  $('ollamaUrl').value = setup.baseUrl || ai.DEFAULT_BASE_URL;
   $('demoChk').checked = !!setup.demo;
-  for (const node of document.querySelectorAll('.origin')) node.textContent = location.origin;
   $('setupDialog').showModal();
   refreshModels();
 }
 
 function startFromSetup() {
   const demo = $('demoChk').checked;
-  const baseUrl = $('ollamaUrl').value.trim() || ai.DEFAULT_BASE_URL;
   const seats = ['pick0', 'pick1', 'pick2'].map((id) => $(id).value.trim());
   if (!demo) {
-    if (seats.some((s) => !s)) {
-      showSetupError('Pick one model for each of the three seats.');
+    if (availableModels.length < 3 || seats.some((s) => !s)) {
+      showSetupError('A match needs three different local models. Start a model server with three models, then press Retry.');
       return;
     }
     if (new Set(seats).size !== 3) {
@@ -647,10 +651,11 @@ function startFromSetup() {
       return;
     }
   }
+  const players = demo ? DEMO_PLAYERS : seats.map((id) => availableModels.find((m) => m.id === id)).map((m) => ({ name: displayName(m.name), model: m.name, provider: m.provider, baseUrl: m.baseUrl }));
+  const baseUrl = ai.DEFAULT_BASE_URL;
   setup = { baseUrl, demo, seats };
   store.saveSetup(setup);
   $('setupDialog').close();
-  const players = demo ? DEMO_PLAYERS : seats.map((model) => ({ name: displayName(model), model }));
   startMatch({ baseUrl, demo, players });
 }
 
@@ -687,11 +692,10 @@ function wireEvents() {
     renderPanels();
     toast('Memory cleared for every model.');
   });
-  $('btnSetup').addEventListener('click', openSetup);
+  $('btnSetup').addEventListener('click', () => { autoStartOnDiscovery = false; openSetup(); });
   $('btnCancelSetup').addEventListener('click', () => $('setupDialog').close());
   $('btnStartMatch').addEventListener('click', startFromSetup);
   $('btnRefresh').addEventListener('click', refreshModels);
-  $('ollamaUrl').addEventListener('change', refreshModels);
   $('demoChk').addEventListener('change', syncDemoLock);
   $('speedSel').addEventListener('change', (e) => {
     speedIdx = Number(e.target.value) || 0;
