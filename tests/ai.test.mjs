@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDecision, describeLegal, buildDecisionMessages, buildMemoryMessages, computeHandFacts, summarizeStreetHistory, sanitizeMemoryNotes, isThinkingModel } from '../js/ai.js';
+import { parseDecision, describeLegal, buildDecisionMessages, buildDecisionState, buildLegalActions, decideWithRetry, validateDecisionReply, validateMemoryOutput, buildMemoryMessages, computeHandFacts, summarizeStreetHistory, isThinkingModel } from '../js/ai.js';
 import * as E from '../js/engine.js';
 import { cardLabel } from '../js/poker.js';
 
@@ -102,47 +102,116 @@ test('decision prompt shows own cards, state, and memory but never opponent hole
   E.startHand(st);
   st.finishedHands.push({ perSeat: ['Old hand summary line'] });
   const legal = E.getLegal(st, 0);
-  const msg = buildDecisionMessages({
-    state: st, seat: 0, legal, memory: 'SELF: I call too much.', recentHands: [st.finishedHands[0].perSeat[0]],
-  });
+  const legalActions = buildLegalActions(st, 0);
+  const msg = buildDecisionMessages({ state: st, seat: 0, legalActions });
   assert.equal(msg[0].role, 'system');
   assert.equal(msg[1].role, 'user');
   const all = msg.map((m) => m.content).join('\n');
   for (const c of st.seats[0].hole) assert.ok(all.includes(cardLabel(c)), 'own hole card missing');
-  assert.ok(all.includes('SELF: I call too much.'));
-  assert.ok(all.includes('Old hand summary line'));
-  assert.ok(all.includes('Hand 1 of 10'));
-  assert.ok(all.includes('Pot: 30'));
-  assert.ok(all.includes('Your legal actions'));
-  assert.ok(all.includes('Engine hand facts:'));
-  assert.ok(all.includes('Street history (engine-recorded actions):'));
-  assert.ok(all.includes('all_in'));
+  assert.ok(all.includes('"hand_number": 1'));
+  assert.ok(all.includes('"total_hands": 10'));
+  assert.ok(all.includes('"pot_size": 30'));
+  assert.ok(all.includes('"legal_actions"'));
+  assert.ok(all.includes('"hole_cards"'));
   for (const i of [1, 2]) {
     for (const c of st.seats[i].hole) assert.ok(!all.includes(cardLabel(c)), `opponent card ${cardLabel(c)} leaked`);
   }
 });
 
-test('memory prompt carries the old notes and verified showdown hand facts', () => {
-  const verified = [{ name: 'Bob', hole: [makeCard('K','s'), makeCard('K','h')], handName: 'Pair of Kings' }];
-  const msg = buildMemoryMessages({ name: 'Qwen', opponents: ['Bob', 'Cid'], memory: 'SELF: tight', handSummary: 'Hand 1: showdown complete.', verifiedShowdownHands: verified });
-  const all = msg.map((m) => m.content).join('\n');
-  assert.ok(all.includes('SELF: tight'));
-  assert.ok(all.includes('Hand 1: showdown complete.'));
-  assert.ok(all.includes('BOB'));
-  assert.ok(all.includes('CID'));
-  assert.ok(all.includes('150 words'));
-  assert.ok(all.includes('engine-verified hand facts below are authoritative'));
-  assert.ok(all.includes('Pair of Kings'));
+test('memory prompt sends only literal hand evidence and numeric counters', () => {
+  const counters = { Ana: { hands_played: 1, vpip_count: 1, pfr_count: 0, three_bet_count: 0, folded_to_raise_count: 0, showdowns_won: 0 } };
+  const msg = buildMemoryMessages({ actionLogLines: ['Ana calls 20'], streetsReached: ['Pre-flop'], shownCards: 'none', counters });
+  const data = JSON.parse(msg[1].content);
+  assert.deepEqual(Object.keys(data), ['action_log_lines', 'streets_reached', 'shown_cards', 'counters']);
+  assert.deepEqual(data.action_log_lines, ['Ana calls 20']);
+  assert.deepEqual(data.streets_reached, ['Pre-flop']);
+  assert.equal(data.shown_cards, 'none');
+  assert.equal(data.counters.Ana.vpip_count, 1);
 });
 
-test('memory sanitizer replaces invented opponent hand rankings with verified facts', () => {
-  const noShow = sanitizeMemoryNotes('SELF: patient\nBOB: he had quads and raised often.', { opponents: ['Bob'] });
-  assert.equal(noShow, 'SELF: patient\nBOB: no hand was shown; keep notes to observed actions.');
-  const shown = sanitizeMemoryNotes('BOB: he had quads and played aggressively.', {
-    opponents: ['Bob'],
-    verifiedShowdownHands: [{ name: 'Bob', hole: [makeCard('K','s'), makeCard('K','h')], handName: 'Pair of Kings' }],
+test('memory validation rejects unplayed streets, long notes, and non-JSON', () => {
+  const players = ['Ana', 'Bob'];
+  const valid = validateMemoryOutput('{"Ana":"Called the pre-flop raise.","Bob":"Checked pre-flop."}', players, ['Pre-flop']);
+  assert.equal(valid.ok, true);
+  const unplayed = validateMemoryOutput('{"Ana":"Called on the flop.","Bob":"Checked pre-flop."}', players, ['Pre-flop']);
+  assert.deepEqual(unplayed.rejected, ['Ana']);
+  assert.ok(unplayed.notes.Bob);
+  const long = validateMemoryOutput(JSON.stringify({ Ana: Array(26).fill('word').join(' '), Bob: 'Checked pre-flop.' }), players, ['Pre-flop']);
+  assert.deepEqual(long.rejected, ['Ana']);
+  assert.equal(validateMemoryOutput('not json', players, ['Pre-flop']).ok, false);
+});
+
+test('legal sizing menu suppresses deep weak ace shoves and gates all-in correctly', () => {
+  const st = E.createMatch([{ name: 'Ana' }, { name: 'Bob' }, { name: 'Cid' }]);
+  E.startHand(st);
+  st.seats[0].hole = [makeCard('A','s'), makeCard('2','d')];
+  let actions = buildLegalActions(st, 0);
+  assert.deepEqual(actions.filter((a) => a.key.startsWith('raise_')).map((a) => [a.key, a.amount]), [['raise_3x', 60], ['raise_pot', 70]]);
+  assert.ok(!actions.some((a) => a.key === 'all_in'));
+  const block = buildDecisionState(st, 0, actions);
+  assert.equal(block.street, 'Pre-flop');
+  assert.deepEqual(block.board_cards, []);
+  assert.equal(block.position, 'BTN');
+  assert.equal(block.stack_in_bb, 50);
+  assert.ok(Array.isArray(block.legal_actions));
+  assert.equal(actions.find((a) => a.key === 'call').amount, E.getLegal(st, 0).toCall);
+  st.seats[0].hole = [makeCard('A','s'), makeCard('A','h')];
+  assert.ok(buildLegalActions(st, 0).some((a) => a.key === 'all_in'));
+  for (const hole of [
+    [makeCard('J','s'), makeCard('J','h')],
+    [makeCard('A','s'), makeCard('K','s')],
+    [makeCard('A','s'), makeCard('K','d')],
+  ]) {
+    st.seats[0].hole = hole;
+    assert.ok(buildLegalActions(st, 0).some((a) => a.key === 'all_in'));
+  }
+
+  const short = E.createMatch([{ name: 'Ana' }, { name: 'Bob' }, { name: 'Cid' }]);
+  short.seats[0].stack = 300;
+  E.startHand(short);
+  short.seats[0].hole = [makeCard('A','s'), makeCard('2','d')];
+  assert.ok(buildLegalActions(short, 0).some((a) => a.key === 'all_in'));
+});
+
+test('post-flop menu is discrete and marks heads-up big blind acting first', () => {
+  const headsUp = E.createMatch([{ name: 'Ana' }, { name: 'Bob' }, { name: 'Cid' }]);
+  headsUp.seats[2].stack = 0;
+  E.startHand(headsUp);
+  E.act(headsUp, headsUp.toAct, { action: 'call' });
+  E.act(headsUp, headsUp.toAct, { action: 'call' });
+  headsUp.seats[headsUp.toAct].hole = [makeCard('2','s'), makeCard('7','d')];
+  const state = buildDecisionState(headsUp, headsUp.toAct);
+  assert.equal(headsUp.street, 'flop');
+  assert.equal(state.position, 'BB');
+  assert.equal(state.acts_first_postflop, true);
+  assert.deepEqual(state.legal_actions.map((a) => a.key), ['check', 'bet_half_pot', 'bet_pot']);
+  assert.ok(!state.legal_actions.some((a) => a.key === 'fold'), 'fold is not offered when checking is free');
+});
+
+test('decision reply must use a menu key and retries once before pot-odds fallback', async () => {
+  const st = E.createMatch([{ name: 'Ana' }, { name: 'Bob' }, { name: 'Cid' }]);
+  E.startHand(st);
+  const actions = buildLegalActions(st, 0);
+  const first = validateDecisionReply('{"thought":"x","action":"raise_to_900"}', actions, st, 0);
+  assert.equal(first.ok, false);
+  const oversized = validateDecisionReply('{"thought":"x","action":"raise_pot"}', [{ key: 'raise_pot', amount: 1000, mode: 'raise' }], st, 0);
+  assert.equal(oversized.ok, false);
+  let calls = 0;
+  const retried = await decideWithRetry({
+    legalActions: actions, state: st, seatIndex: 0, potOddsPct: 30,
+    ask: async (correction) => { calls++; return calls === 1 ? { content: 'not json' } : { content: '{"thought":"I call.","action":"call"}' }; },
   });
-  assert.equal(shown, 'BOB: engine showed K♠ K♥; computed hand was Pair of Kings.');
+  assert.equal(calls, 2);
+  assert.equal(retried.action, 'call');
+
+  calls = 0;
+  const fallback = await decideWithRetry({
+    legalActions: actions, state: st, seatIndex: 0, potOddsPct: 40,
+    ask: async () => { calls++; return { content: 'not json' }; },
+  });
+  assert.equal(calls, 2);
+  assert.equal(fallback.action, 'fold');
+  assert.equal(fallback.fallback, true);
 });
 
 test('only Qwen 3 runs with thinking on', () => {

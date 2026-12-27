@@ -1,7 +1,7 @@
 // js/ai.js — prompts, Ollama chat calls, reply parsing, memory notes, and demo players.
 
 import { evaluate, cardLabel, rankOf, suitOf, freshDeck, RANK_CHARS } from './poker.js';
-import { STREET_LABELS, STREETS } from './engine.js';
+import { getLegal, STREET_LABELS, STREETS } from './engine.js';
 
 export const DEFAULT_BASE_URL = 'http://localhost:11434';
 export const SERVER_CANDIDATES = [
@@ -28,10 +28,10 @@ function abortError() {
 
 const DECISION_SCHEMA = {
   type: 'object',
+  additionalProperties: false,
   properties: {
     thought: { type: 'string' },
-    action: { type: 'string', enum: ['fold', 'check', 'call', 'bet', 'raise', 'all_in'] },
-    raise_to: { type: 'integer' },
+    action: { type: 'string' },
   },
   required: ['thought', 'action'],
 };
@@ -139,6 +139,161 @@ async function chatWithFallback({ provider = 'ollama', baseUrl, body, signal, on
 
 // ---------- prompt building ----------
 
+const STAT_KEYS = ['hands_played', 'vpip_count', 'pfr_count', 'three_bet_count', 'folded_to_raise_count', 'showdowns_won'];
+const safeStats = (seat) => Object.fromEntries(STAT_KEYS.map((key) => [key, Number(seat.stats?.[key] || 0)]));
+
+function premiumHole(hole) {
+  if (hole.length !== 2) return false;
+  const ranks = hole.map(rankOf).sort((a, b) => b - a);
+  const pair = ranks[0] === ranks[1] && [9, 10, 11, 12].includes(ranks[0]); // JJ+
+  const aceKing = ranks[0] === 12 && ranks[1] === 11;
+  return pair || aceKing;
+}
+
+function addSizeAction(actions, key, amount, maxTarget, minTarget, mode) {
+  const target = Math.min(maxTarget, Math.floor(amount));
+  if (target >= minTarget) actions.push({ key, amount: target, mode });
+}
+
+export function buildLegalActions(state, seatIndex) {
+  const seat = state.seats[seatIndex];
+  const legal = getLegal(state, seatIndex);
+  const bigBlind = state.blindAmounts?.bigBlind || state.rules.bigBlind;
+  const stackInBb = seat.stack / bigBlind;
+  const strongHole = premiumHole(seat.hole);
+  const allowAllIn = stackInBb <= 15 || strongHole;
+  const actions = [];
+  if (legal.toCall > 0) actions.push({ key: 'fold', amount: 0, mode: 'fold' });
+  else actions.push({ key: 'check', amount: 0, mode: 'check' });
+  if (legal.toCall > 0 && legal.canCall) actions.push({ key: 'call', amount: legal.toCall, pay_amount: legal.callAmount, mode: 'call' });
+
+  if (legal.canRaise) {
+    const preflop = state.street === 'preflop';
+    const maxTarget = legal.maxRaiseTo;
+    const riskCap = stackInBb > 15
+      ? preflop
+        ? 4 * Math.max(legal.currentBet, bigBlind)
+        : legal.currentBet + state.pot * 1.5
+      : maxTarget;
+    const cappedMax = Math.min(maxTarget, Math.floor(riskCap));
+    if (preflop) {
+      const base = Math.max(legal.currentBet, bigBlind);
+      addSizeAction(actions, 'raise_3x', 3 * base, cappedMax, legal.minRaiseTo, 'raise');
+      const potTarget = legal.currentBet + state.pot + legal.callAmount;
+      addSizeAction(actions, 'raise_pot', potTarget, cappedMax, legal.minRaiseTo, 'raise');
+    } else if (legal.toCall === 0) {
+      addSizeAction(actions, 'bet_half_pot', Math.max(legal.minRaiseTo, Math.ceil(state.pot / 2)), cappedMax, legal.minRaiseTo, 'raise');
+      addSizeAction(actions, 'bet_pot', Math.max(legal.minRaiseTo, state.pot), cappedMax, legal.minRaiseTo, 'raise');
+    } else {
+      addSizeAction(actions, 'raise_min', legal.minRaiseTo, cappedMax, legal.minRaiseTo, 'raise');
+      const potRaise = legal.currentBet + state.pot + legal.callAmount;
+      addSizeAction(actions, 'bet_pot', potRaise, cappedMax, legal.minRaiseTo, 'raise');
+    }
+    if (allowAllIn) actions.push({ key: 'all_in', amount: maxTarget, mode: 'all_in' });
+  } else if (allowAllIn && legal.isAllInCall) {
+    actions.push({ key: 'all_in', amount: legal.callAmount, mode: 'call' });
+  }
+  return actions;
+}
+
+export function buildDecisionState(state, seatIndex, legalActions = buildLegalActions(state, seatIndex)) {
+  const seat = state.seats[seatIndex];
+  const liveOpponents = state.seats.filter((s) => s.seat !== seatIndex && s.inHand && !s.folded);
+  const otherSeats = state.seats.filter((s) => s.seat !== seatIndex);
+  const headsUpVsSmallBlind = liveOpponents.length === 1
+    && state.blinds?.bb === seatIndex
+    && state.seats[state.blinds.sb]?.inHand
+    && !state.seats[state.blinds.sb]?.folded;
+  const position = state.button === seatIndex ? 'BTN' : state.blinds?.sb === seatIndex ? 'SB' : 'BB';
+  const bigBlind = state.blindAmounts?.bigBlind || state.rules.bigBlind;
+  const legal = getLegal(state, seatIndex);
+  const callAmount = legal.callAmount;
+  const potOdds = callAmount > 0 ? callAmount / (state.pot + callAmount) * 100 : 0;
+  const facts = computeHandFacts(state, seatIndex);
+  const opponentStats = Object.fromEntries(otherSeats.map((s) => [s.name, safeStats(s)]));
+  return {
+    hand_number: state.handNumber,
+    total_hands: state.rules.maxHands,
+    street: STREET_LABELS[state.street],
+    position,
+    active_opponents_count: liveOpponents.length,
+    acts_first_postflop: headsUpVsSmallBlind && state.street !== 'preflop',
+    hole_cards: seat.hole.map(cardLabel),
+    board_cards: state.street === 'preflop' ? [] : state.board.map(cardLabel),
+    pot_size: state.pot,
+    current_bet: state.currentBet,
+    to_call: legal.toCall,
+    pot_odds_pct: Math.round(potOdds * 10) / 10,
+    stack: seat.stack,
+    stack_in_bb: Math.round((seat.stack / bigBlind) * 10) / 10,
+    legal_actions: legalActions,
+    opponent_stats: opponentStats,
+    engine_hand_facts: {
+      made_hand: facts.madeHand,
+      board_pairs: facts.boardPairs,
+      shared_trips: facts.sharedTrips || 'none',
+      cards_remaining: facts.remainingToDeal,
+      draws: facts.draws,
+    },
+  };
+}
+
+function isOversizedAction(option, state, seatIndex) {
+  if (!option || option.key === 'all_in') return false;
+  const seat = state.seats[seatIndex];
+  const bigBlind = state.blindAmounts?.bigBlind || state.rules.bigBlind;
+  if (seat.stack / bigBlind <= 15) return false;
+  if (state.street === 'preflop') return option.amount > 4 * Math.max(state.currentBet, bigBlind);
+  return option.mode === 'raise' && option.amount - state.currentBet > state.pot * 1.5;
+}
+
+export function validateDecisionReply(content, legalActions, state, seatIndex) {
+  let value;
+  try { value = JSON.parse(String(content || '').trim()); }
+  catch { return { ok: false, error: 'reply must be one JSON object' }; }
+  if (!value || Array.isArray(value) || typeof value !== 'object' || typeof value.thought !== 'string' || typeof value.action !== 'string' || Object.keys(value).some((key) => !['thought', 'action'].includes(key))) {
+    return { ok: false, error: 'reply must contain only string fields thought and action' };
+  }
+  const option = legalActions.find((item) => item.key === value.action);
+  if (!option) return { ok: false, error: `action must be one of: ${legalActions.map((item) => item.key).join(', ')}` };
+  if (isOversizedAction(option, state, seatIndex)) return { ok: false, error: `${value.action} exceeds the safe size limit` };
+  return { ok: true, value: { thought: value.thought.trim(), action: value.action, option } };
+}
+
+export function fallbackAction(legalActions, potOddsPct) {
+  if (legalActions.some((item) => item.key === 'check')) return 'check';
+  if (potOddsPct <= 25 && legalActions.some((item) => item.key === 'call')) return 'call';
+  if (legalActions.some((item) => item.key === 'fold')) return 'fold';
+  return legalActions[0]?.key || 'check';
+}
+
+export async function decideWithRetry({ ask, legalActions, state, seatIndex, potOddsPct }) {
+  let first = null;
+  let lastError = 'no response';
+  try {
+    first = await ask();
+    const firstCheck = validateDecisionReply(first.content, legalActions, state, seatIndex);
+    if (firstCheck.ok) return { ...firstCheck.value, thinking: first.thinking || '', raw: first.content, attempts: 1, failed: false };
+    lastError = firstCheck.error;
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
+    lastError = error.message || String(error);
+  }
+  const allowed = legalActions.map((item) => item.key).join(', ');
+  let second = null;
+  try {
+    second = await ask(`Your previous reply was invalid: ${lastError}. Reply once with exactly {"thought":"one short reason","action":"KEY"}. Allowed keys: ${allowed}. Do not include a size.`);
+    const checked = validateDecisionReply(second.content, legalActions, state, seatIndex);
+    if (checked.ok) return { ...checked.value, thinking: `${first?.thinking || ''}${second.thinking || ''}`, raw: second.content, attempts: 2, failed: false };
+    lastError = checked.error;
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
+    lastError = error.message || String(error);
+  }
+  const action = fallbackAction(legalActions, potOddsPct);
+  return { action, thought: `(Automatic ${action}: the model did not return a valid legal action. ${lastError})`, thinking: `${first?.thinking || ''}${second?.thinking || ''}`, raw: second?.content || first?.content || '', attempts: 2, failed: false, fallback: true };
+}
+
 export function describeLegal(legal) {
   const toCall = Number(legal.toCall ?? legal.callAmount ?? 0);
   const lines = [];
@@ -231,65 +386,19 @@ export function computeHandFacts(state, seatIndex) {
   };
 }
 
-export function buildDecisionMessages({ state, seat: idx, legal, memory = '', recentHands = [] }) {
-  const seat = state.seats[idx];
-  const r = state.rules;
-  const { sb, bb } = state.blinds || {};
-
+export function buildDecisionMessages({ state, seat: idx, legalActions = buildLegalActions(state, idx) }) {
+  const stateBlock = buildDecisionState(state, idx, legalActions);
   const system = [
-    `You are ${seat.name}, one of three AI poker players in a No-Limit Texas Hold'em match. You are competitive and you want to win every chip at the table.`,
-    "You only see your own two hole cards and the shared community cards. You never see an opponent's hole cards unless they are shown at showdown.",
-    '',
-    'Your private notes from earlier hands (about yourself and your opponents):',
-    (memory && memory.trim()) || '(empty — you have no notes yet)',
-    'Older memory notes are hypotheses. They never override the exact engine hand facts and legal actions in the current prompt.',
-  ];
-  if (recentHands.length) {
-    system.push('', 'How the last hands of this match went for you:');
-    for (const h of recentHands) system.push(h, '');
-  }
-  system.push(
-    '',
-    'Answer with ONLY one JSON object in this exact shape:',
-    '{"thought": "your reasoning here", "action": "fold | check | call | bet | raise | all_in", "raise_to": 0}',
-    '- "thought": one or two short sentences in first person: your read and why you pick this move.',
-    '- "action": choose only one action listed under Your legal actions right now.',
-    '- "raise_to": for bet, raise, or all_in, the TOTAL chips your bet this round will be after the move (not the extra amount). For other actions write 0.'
-  );
-
-  const lines = [];
-  lines.push(`Hand ${state.handNumber} of ${r.maxHands} — ${STREET_LABELS[state.street]} — blinds ${r.smallBlind}/${r.bigBlind}`);
-  lines.push(`Your hole cards: ${seat.hole.map(cardLabel).join(' ')}`);
-  lines.push(`Community cards: ${state.board.length ? state.board.map(cardLabel).join(' ') : '(none yet)'}`);
-  const facts = computeHandFacts(state, idx);
-  lines.push(`Engine hand facts: ${facts.madeHand}`);
-  lines.push(`Board pair facts: ${facts.boardPairs}${facts.sharedTrips ? `; ${facts.sharedTrips}` : ''}`);
-  lines.push(`Cards remaining to be dealt: ${facts.remainingToDeal}`);
-  lines.push(`Draw facts: ${facts.draws}`);
-  lines.push(`Pot: ${state.pot} chips. It costs ${legal.callAmount} chips to call.`);
-  lines.push('Table (clockwise, starting with you):');
-  for (let k = 0; k < state.seats.length; k++) {
-    const i = (idx + k) % state.seats.length;
-    const s = state.seats[i];
-    const tags = [];
-    if (i === idx) tags.push('YOU');
-    if (i === state.button) tags.push('dealer');
-    if (i === sb) tags.push('small blind');
-    if (i === bb) tags.push('big blind');
-    if (!s.inHand) tags.push('out of chips');
-    else if (s.folded) tags.push('folded');
-    if (s.allIn) tags.push('all in');
-    let line = `- ${s.name}${tags.length ? ` [${tags.join(', ')}]` : ''}: ${s.stack} chips`;
-    if (s.bet > 0) line += `, ${s.bet} bet this round`;
-    lines.push(line);
-  }
-  lines.push('Street history (engine-recorded actions):');
-  lines.push(summarizeStreetHistory(state));
-  lines.push('', 'Your legal actions right now:', describeLegal(legal), '', 'What is your move?');
-
+    'You are a Texas Hold’em player. Choose one action using only the provided state block and numeric opponent_stats.',
+    'Do not invent cards, betting history, streets, or facts. Do not reason about community cards that are not in board_cards.',
+    'At 50 or more big blinds, offsuit weak aces A2o through A9o are call or small-pot hands, not value jams.',
+    'Heads-up post-flop, the big blind acts first against the small blind. Use acts_first_postflop and position exactly as provided.',
+    'Use only a key listed in legal_actions. Never add a chip amount or change the action key.',
+    'Return exactly one JSON object with string fields thought and action, for example {"thought":"I check to see the next card.","action":"check"}. No markdown or extra fields.',
+  ].join('\n');
   return [
-    { role: 'system', content: system.join('\n') },
-    { role: 'user', content: lines.join('\n') },
+    { role: 'system', content: system },
+    { role: 'user', content: `STATE (authoritative key-value data):\n${JSON.stringify(stateBlock, null, 2)}` },
   ];
 }
 
@@ -344,99 +453,69 @@ export async function decide({
   provider = 'ollama',
   baseUrl = DEFAULT_BASE_URL,
   model,
+  state,
+  seat: seatIndex,
+  legalActions = buildLegalActions(state, seatIndex),
   think = false,
   signal,
   onDelta,
-  retry = null,
-  ...promptArgs
 }) {
-  const messages = buildDecisionMessages(promptArgs);
-  if (retry?.reason) {
-    messages.push({
-      role: 'user',
-      content: `Your last answer was not accepted: ${retry.reason}\nYour legal actions are:\n${describeLegal(promptArgs.legal)}\nAnswer again with only the JSON object.`,
+  const stateBlock = buildDecisionState(state, seatIndex, legalActions);
+  const baseMessages = buildDecisionMessages({ state, seat: seatIndex, legalActions });
+  const ask = async (correction = '') => {
+    const messages = correction ? [...baseMessages, { role: 'user', content: correction }] : baseMessages;
+    return chatWithFallback({
+      provider,
+      baseUrl,
+      body: { model, messages, think, format: { ...DECISION_SCHEMA, properties: { ...DECISION_SCHEMA.properties, action: { type: 'string', enum: legalActions.map((item) => item.key) } } }, options: { temperature: 0.8, top_p: 0.95 } },
+      signal,
+      onDelta,
+      timeoutMs: DECISION_TIMEOUT_MS,
     });
-  }
-  const baseBody = { model, messages, think, format: DECISION_SCHEMA, options: { temperature: 0.8, top_p: 0.95 } };
-
-  let out;
-  try {
-    out = await chatWithFallback({ provider, baseUrl, body: baseBody, signal, onDelta, timeoutMs: DECISION_TIMEOUT_MS });
-  } catch (e) {
-    if (e.name === 'AbortError' && signal?.aborted) throw e;
-    const why = e.name === 'TimeoutError' ? `timed out after ${Math.round(DECISION_TIMEOUT_MS / 1000)} s` : e.message;
-    return { failed: true, error: why, thought: `(No answer from ${model}: ${why}.)`, thinking: '', raw: '', attempts: 1 };
-  }
-
-  let parsed = parseDecision(out.content);
-  let attempts = 1;
-  if (!parsed.ok) {
-    attempts = 2;
-    messages.push({ role: 'assistant', content: out.content || '' });
-    messages.push({
-      role: 'user',
-      content: `Your reply could not be used (${parsed.error}). Reply with ONLY the JSON object, for example: {"thought": "I call because the price is good.", "action": "call", "raise_to": 0}`,
-    });
-    try {
-      const second = await chatWithFallback({ provider, baseUrl, body: { ...baseBody, messages }, signal, onDelta, timeoutMs: DECISION_TIMEOUT_MS });
-      out = { thinking: out.thinking + second.thinking, content: second.content };
-      parsed = parseDecision(second.content);
-    } catch (e) {
-      if (e.name === 'AbortError' && signal?.aborted) throw e;
-    }
-  }
-  if (!parsed.ok) {
-    return { failed: true, error: parsed.error, thought: `(No usable answer from ${model}.)`, thinking: out.thinking || '', raw: out.content || '', attempts };
-  }
-  return { ...parsed.value, thinking: out.thinking || '', raw: out.content || '', failed: false, attempts };
+  };
+  return decideWithRetry({ ask, legalActions, state, seatIndex, potOddsPct: stateBlock.pot_odds_pct });
 }
 
 // ---------- memory notes ----------
 
-export function buildMemoryMessages({ name, opponents, memory = '', handSummary, verifiedShowdownHands = [] }) {
+export function validateMemoryOutput(content, playerNames, streetsReached) {
+  let parsed;
+  try { parsed = JSON.parse(String(content || '').trim()); }
+  catch { return { ok: false, error: 'memory reply must be one JSON object', notes: {}, rejected: [...playerNames] }; }
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object' || Object.keys(parsed).length !== playerNames.length || playerNames.some((name) => typeof parsed[name] !== 'string')) {
+    return { ok: false, error: 'memory reply must contain one string for each player', notes: {}, rejected: [...playerNames] };
+  }
+  const reached = new Set(streetsReached.map((street) => street.toLowerCase()));
+  const notes = {};
+  const rejected = [];
+  for (const name of playerNames) {
+    const note = parsed[name].trim();
+    const words = note.split(/\s+/).filter(Boolean);
+    const sentenceMarks = note.match(/[.!?](?=\s|$)/g) || [];
+    const noteWithoutPreflop = note.replace(/\bpre-flop\b/ig, '');
+    const unplayedStreet = ['flop', 'turn', 'river', 'showdown'].some((street) => new RegExp(`\\b${street}\\b`, 'i').test(noteWithoutPreflop) && !reached.has(street));
+    if (!note || words.length > 25 || sentenceMarks.length > 1 || unplayedStreet) rejected.push(name);
+    else notes[name] = note;
+  }
+  return { ok: rejected.length === 0, notes, rejected, error: rejected.length ? 'one or more notes were too long, multi-sentence, or mentioned an unplayed street' : '' };
+}
+
+export function buildMemoryMessages({ actionLogLines, streetsReached, shownCards, counters }) {
+  const names = Object.keys(counters);
   const system = [
-    `You are ${name}, a poker player at a 3-player No-Limit Hold'em table. You keep a short private notebook to improve your game.`,
-    "Write honest, specific notes about your own play and about your opponents' strengths and weaknesses. Maximum 150 words. Plain text only, no markdown.",
-    'The engine-verified hand facts below are authoritative. Never invent or infer an opponent hand. Only describe an opponent hand if its shown cards and computed hand name appear in the verified showdown facts. Remove any old note that conflicts with these facts.',
-    'Use this layout:',
-    'SELF: ...',
-    ...opponents.map((o) => `${o.toUpperCase()}: ...`),
+    'Write exactly one short factual note string per player, no more than 25 words and at most one sentence each.',
+    'Use only observed actions from action_log_lines and numeric values in counters. Never invent cards, streets, hands, motives, or outcomes.',
+    'Return one strict JSON object with exactly these player names as keys and one string as each value. No markdown or other fields.',
+    `Required player keys: ${names.join(', ')}`,
   ].join('\n');
-  const user = [
-    'Latest hand — engine-verified facts and actions:',
-    handSummary,
-    `Verified showdown hands: ${verifiedShowdownHands.length
-      ? verifiedShowdownHands.map((h) => `${h.name}: ${h.hole.map(cardLabel).join(' ')} (${h.handName})`).join('; ')
-      : 'none; no opponent cards were shown'}`,
-    '',
-    'Your notes so far:',
-    (memory && memory.trim()) || '(none yet)',
-    '',
-    'Rewrite your notes now. Keep what is still true, add what this hand taught you, drop what is stale. Maximum 150 words.',
-  ].join('\n');
-  return [
-    { role: 'system', content: system },
-    { role: 'user', content: user },
-  ];
+  const user = JSON.stringify({ action_log_lines: [...actionLogLines], streets_reached: [...streetsReached], shown_cards: shownCards, counters });
+  return [{ role: 'system', content: system }, { role: 'user', content: user }];
 }
 
-const HAND_CLAIM = /\b(pair|two pair|three of a kind|trips|set|straight|flush|full house|four of a kind|quads|straight flush)\b/i;
-
-export function sanitizeMemoryNotes(text, { opponents = [], verifiedShowdownHands = [] } = {}) {
-  const shown = new Map(verifiedShowdownHands.map((h) => [h.name.toLowerCase(), h]));
-  return String(text || '').split('\n').map((line) => {
-    const match = line.match(/^\s*([^:]+):\s*(.*)$/);
-    if (!match || !HAND_CLAIM.test(match[2])) return line;
-    const opponent = opponents.find((name) => name.toLowerCase() === match[1].trim().toLowerCase());
-    if (!opponent) return line;
-    const fact = shown.get(opponent.toLowerCase());
-    if (!fact) return `${match[1].trim()}: no hand was shown; keep notes to observed actions.`;
-    return `${match[1].trim()}: engine showed ${fact.hole.map(cardLabel).join(' ')}; computed hand was ${fact.handName}.`;
-  }).join('\n').slice(0, 1600);
-}
-
-export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE_URL, model, name, opponents, memory = '', handSummary, verifiedShowdownHands = [], signal }) {
-  const messages = buildMemoryMessages({ name, opponents, memory, handSummary, verifiedShowdownHands });
+export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE_URL, model, actionLogLines, streetsReached, shownCards, counters, signal }) {
+  const playerNames = Object.keys(counters);
+  const messages = buildMemoryMessages({ actionLogLines, streetsReached, shownCards, counters });
+  const schema = { type: 'object', additionalProperties: false, properties: Object.fromEntries(playerNames.map((name) => [name, { type: 'string' }])), required: playerNames };
   const timeout = AbortSignal.timeout(MEMORY_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let res;
@@ -444,7 +523,7 @@ export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE
     res = await fetch(localApi('chat'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, baseUrl: trimUrl(baseUrl), body: { model, messages, stream: false, think: false, options: { temperature: 0.3 } } }),
+      body: JSON.stringify({ provider, baseUrl: trimUrl(baseUrl), body: { model, messages, stream: false, think: false, format: schema, options: { temperature: 0.3 } } }),
       signal: combined,
     });
   } catch (e) {
@@ -454,8 +533,8 @@ export async function updateMemory({ provider = 'ollama', baseUrl = DEFAULT_BASE
   if (!res.ok) throw new Error(`Model server error ${res.status} while updating memory`);
   const data = await res.json();
   const text = String(data?.message?.content || '').trim();
-  if (!text) throw new Error('Empty memory answer');
-  return sanitizeMemoryNotes(text, { opponents, verifiedShowdownHands });
+  if (!text) return { ok: false, error: 'empty memory answer', notes: {}, rejected: playerNames };
+  return validateMemoryOutput(text, playerNames, streetsReached);
 }
 
 // ---------- demo players (no Ollama) ----------
@@ -480,7 +559,8 @@ export async function demoDecide({ state, seat: idx, legal, onDelta, signal }) {
   const rnd = Math.random();
   const potOdds = legal.toCall / Math.max(1, state.pot + legal.toCall);
   const sizing = () => {
-    const to = Math.round((state.currentBet + Math.max(state.pot + legal.toCall, state.rules.bigBlind * 2)) / 10) * 10;
+    const bigBlind = state.blindAmounts?.bigBlind || state.rules.bigBlind;
+    const to = Math.round((state.currentBet + Math.max(state.pot + legal.toCall, bigBlind * 2)) / 10) * 10;
     return Math.min(legal.maxRaiseTo, Math.max(legal.minRaiseTo, to));
   };
 

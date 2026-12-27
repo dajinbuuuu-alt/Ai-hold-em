@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as E from '../js/engine.js';
+import { BLIND_SCHEDULE, blindsForHand } from '../js/engine.js';
 import { cardLabel } from '../js/poker.js';
 
 const RANKS = { '2': 0, '3': 1, '4': 2, '5': 3, '6': 4, '7': 5, '8': 6, '9': 7, '10': 8, J: 9, Q: 10, K: 11, A: 12 };
@@ -64,7 +65,38 @@ test('check-down to showdown reveals hands and keeps the chips whole', () => {
   assert.equal(st.handResult.reveals.length, 3);
   assert.equal(st.handResult.pots[0].amount, 60);
   assert.ok(st.handResult.pots[0].winners.length >= 1 && st.handResult.pots[0].winners.length <= 3);
+  assert.deepEqual(st.seats.map((s) => s.stats.hands_played), [1, 1, 1]);
+  for (let i = 0; i < st.seats.length; i++) assert.equal(st.seats[i].stats.showdowns_won, st.handResult.winners.includes(i) ? 1 : 0);
   assert.equal(total(st), 3000);
+});
+
+test('match counters record VPIP, PFR, three-bets, and folds to a raise', () => {
+  const st = newMatch();
+  E.startHand(st);
+  assert.equal(E.act(st, 0, { action: 'raise', raise_to: 60 }).ok, true);
+  assert.equal(E.act(st, 1, { action: 'raise', raise_to: 180 }).ok, true);
+  assert.equal(E.act(st, 2, { action: 'call' }).ok, true);
+  assert.equal(E.act(st, 0, { action: 'fold' }).ok, true);
+  assert.deepEqual(st.seats[0].stats, { hands_played: 1, vpip_count: 1, pfr_count: 1, three_bet_count: 0, folded_to_raise_count: 1, showdowns_won: 0 });
+  assert.deepEqual(st.seats[1].stats, { hands_played: 1, vpip_count: 1, pfr_count: 1, three_bet_count: 1, folded_to_raise_count: 0, showdowns_won: 0 });
+});
+
+test('10-hand blind schedule escalates at the requested hands', () => {
+  assert.deepEqual(BLIND_SCHEDULE.map(({ smallBlind, bigBlind }) => [smallBlind, bigBlind]), [[10,20],[25,50],[50,100],[100,200]]);
+  assert.deepEqual([1,3,4,6,7,8,9,10].map((hand) => [blindsForHand(hand).smallBlind, blindsForHand(hand).bigBlind]), [[10,20],[10,20],[25,50],[25,50],[50,100],[50,100],[100,200],[100,200]]);
+  const st = newMatch();
+  for (let hand = 1; hand <= 4; hand++) {
+    E.startHand(st);
+    if (hand < 4) {
+      E.act(st, st.toAct, { action: 'fold' });
+      if (st.phase === 'betting') E.act(st, st.toAct, { action: 'fold' });
+      if (st.phase === 'betting') E.act(st, st.toAct, { action: 'fold' });
+      // restore chips because this test checks the scheduled blind levels, not a bust-out.
+      for (const seat of st.seats) seat.stack = 1000;
+    }
+  }
+  assert.equal(st.blindAmounts.bigBlind, 50);
+  assert.equal(st.currentBet, 50);
 });
 
 test('a raise below the minimum is lifted to the minimum raise', () => {
